@@ -6,15 +6,12 @@ without the AirDrop sheet.
 
 ## Install
 
-Discovery is built in. Transfers still come from the `airdrop` binary of
-[zemse/macos-airdrop](https://github.com/zemse/macos-airdrop), which drives the private
-Sharing.framework through sharingd. Install it pinned to the audited commit, then this:
+One binary, nothing else to install. It drives the private Sharing.framework through
+sharingd, as Finder's AirDrop window does.
 
-    cargo install --git https://github.com/zemse/macos-airdrop --rev 6f1a9db --locked
     cargo install --path .
     airdrop-tui [FILE|URL]...
 
-Set `AIRDROP_BIN` if that `airdrop` is not first on PATH (other tools use the same name).
 The first start asks for Bluetooth access for your terminal app; browsing ~/Desktop,
 ~/Documents or ~/Downloads needs Files & Folders access for it.
 
@@ -38,7 +35,7 @@ model, codec, address...).
 | tab | switch to Nearby, the Bluetooth view | |
 | n | label a receiver that hides its name | |
 | z | zip the payload, asks for the zip's name (z again: off) | |
-| c | cancel running transfers | |
+| c | cancel running transfers (the receiver's prompt is withdrawn) | |
 | esc | clear the filter | close |
 | q, ctrl-c | quit | close (q), quit (ctrl-c) |
 
@@ -84,7 +81,7 @@ code being read out is not cut off.
 One in Everyone mode reports its name and model; one in Contacts Only mode answers but
 withholds both, because the receiver decides what it reveals from its own contacts. No
 setting on your side changes that. What you can do is `n`: give the receiver a label, kept
-in `~/.airdrop/known.json` (the file `airdrop` uses too) and shown as "Name (remembered)",
+in `~/.airdrop/known.json` (the file zemse/macos-airdrop's `airdrop` uses too) and shown as "Name (remembered)",
 before the receiver even answers. Discovery recognises the receiver again by its Bonjour
 ID, host or link-local address, which a device can rotate (iOS randomises it) and anyone
 nearby can copy, so a label can go stale or land on another device: "remembered" means
@@ -133,6 +130,14 @@ parsing, as the parser recurses); requests only go to link-local or private addr
 `.local` hosts; at most 32 run at once, 256 receivers and 8 addresses per interface are
 tracked. A request that fails in any way, even by panicking, reports back.
 
+**Sending** is a process per receiver: this binary run as `airdrop-tui --send ID ITEM...`,
+in parallel when several receivers are marked (each person answers their own prompt). It
+opens an `SFOperation` for the receiver, prints sharingd's events as JSON lines on stderr
+and a report on stdout. The TUI stops it by closing its stdin: it cancels the operation, so
+the receiver's prompt is withdrawn, and reports `stopped` within about 2 s; one that does
+not end within 5 s is killed. As the TUI holds that stdin, a TUI that ends, however it ends,
+ends its transfers too.
+
 Each process boundary is deliberate: the private framework and CoreBluetooth deliver
 callbacks on the main run loop, which the TUI's event loop also needs, and a crash in
 private API code stays out of the terminal. The TUI starts a new agent when one dies or
@@ -145,7 +150,7 @@ reader and one reader per transfer run on their own threads and report through a
 | Module | Role |
 | --- | --- |
 | `agent` | discovery: Bonjour (`dnssd`), `/Discover` (`probe`, `caps`), Bluetooth (`ble`), the AirDrop wake-up (`sharing`), names (`known`), state, decisions and snapshots (`room`) |
-| `backend` | process contracts with the agent and with `airdrop`: commands, JSON events, reports |
+| `backend` | process contracts with the agent and the sends: commands, JSON events, reports |
 | `archive` | zipping the payload (`cp -c` staging, `ditto`) before it is sent |
 | `peer` | receivers from a scan, their details, the filter match |
 | `nearby` | Apple devices heard over Bluetooth, and what they broadcast |
@@ -157,8 +162,7 @@ reader and one reader per transfer run on their own threads and report through a
 The agent only talks to AirDrop receivers Bonjour reports, never to this Mac (an empty
 `/Discover` request, nothing about you), listens to Bluetooth without sending anything, and
 writes only `~/.airdrop/known.json` (with a `known.lock` beside it and short-lived
-temporary files). `airdrop` is pinned to commit 6f1a9db, which was read before use; re-read
-it before bumping. `plist` is pinned exactly: the depth check uses its unstable event
+temporary files). A send talks only to sharingd. `plist` is pinned exactly: the depth check uses its unstable event
 reader.
 
 ## Development
@@ -169,22 +173,25 @@ reader.
     cargo clippy --all-targets
     cargo fmt
 
-The tests never touch AirDrop: every one runs against a shell script standing in for
-`airdrop` and the agent (`src/testutil.rs`, `tests/e2e.rs`; `AIRDROP_TUI_AGENT` points the
-binary at it). Unit tests cover parsing and formatting;
+The tests never touch AirDrop: every one runs against a shell script standing in for the
+agent and the sends (`src/testutil.rs`, `tests/e2e.rs`; `AIRDROP_TUI_AGENT` points the
+binary at it), apart from the sender's own unit tests, which cover its arguments and its
+events-to-outcome logic. Unit tests cover parsing and formatting;
 component tests drive the app with keys and worker messages, run real subprocesses, and
 render frames with Ratatui's `TestBackend`; the end-to-end tests run the binary in a
 pseudo-terminal to cover terminal setup, crossterm's key and paste decoding, and terminal
 restore on exit. The agent's radio side (Bonjour callbacks, CoreBluetooth) needs devices
 and is checked by hand: `airdrop-tui --agent` prints its snapshots, and closing its stdin
-(ctrl-d) ends it. So are sending to a real device (with the agent running: the scanner no
-longer pauses during sends), the AirDrop code alert and Contacts Only discovery.
+(ctrl-d) ends it. So are sending to a real device and canceling a send waiting for an
+answer, the AirDrop code alert and Contacts Only discovery. `airdrop-tui --send NOBODY
+https://example.com` (an ID no receiver has) exercises the sender with nobody to reach:
+it stays in `connecting`; ctrl-d stops it.
 
 ## Acknowledgements
 
 airdrop-tui stands on [macos-airdrop](https://github.com/zemse/macos-airdrop) by Soham
 Zemse (MIT license): the reverse engineering of AirDrop's private Sharing.framework API, the
 `/Discover` probe, the Continuity decoding of Bluetooth advertisements and the store of
-known names all come from it. The agent's discovery is derived from its code, rearranged to
-run continuously (license in `LICENSES/macos-airdrop-MIT.txt`), and transfers still go
-through its `airdrop` binary.
+known names all come from it. Discovery and sending (`src/agent/`) are derived from its
+code, discovery rearranged to run continuously, sending to be stopped cleanly (license in
+`LICENSES/macos-airdrop-MIT.txt`).

@@ -3,7 +3,7 @@ name = "airdrop-tui"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Terminal UI for AirDrop on macOS, with continuous discovery; sends through zemse/macos-airdrop"
+description = "Terminal UI for AirDrop on macOS"
 readme = "README.md"
 publish = false
 

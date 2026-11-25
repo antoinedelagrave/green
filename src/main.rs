@@ -1,13 +1,14 @@
 //! airdrop-tui: a terminal UI for AirDrop on macOS.
 //!
-//! Discovery is done by the agent, this same binary run as `airdrop-tui --agent` in a child
-//! process that streams snapshots of the room (see `agent`). Transfers are still done by the
-//! `airdrop` binary of zemse/macos-airdrop, one process per send (see `backend`). The main
-//! thread owns the `App` and loops draw, input, drain; the agent's reader and one reader per
-//! transfer run on their own threads and report through a channel.
+//! The private AirDrop work runs in child processes of this same binary: discovery as
+//! `airdrop-tui --agent`, which streams snapshots of the room, and each transfer as
+//! `airdrop-tui --send` (see `agent`, `backend`). The main thread owns the `App` and loops
+//! draw, input, drain; the agent's reader and one reader per transfer run on their own
+//! threads and report through a channel.
 //!
-//! - `agent`: the discovery process (Bonjour, `/Discover`, Bluetooth), behind `--agent`
-//! - `backend`: process contracts with the agent and with `airdrop`
+//! - `agent`: discovery (Bonjour, `/Discover`, Bluetooth) behind `--agent`, sending behind
+//!   `--send`
+//! - `backend`: the process contracts with them
 //! - `archive`: zipping folders before they are sent
 //! - `peer`: receivers from a scan, their details and the filter match
 //! - `nearby`: Apple devices heard over Bluetooth, and what they broadcast
@@ -45,9 +46,12 @@ use backend::{Backend, Msg};
 const FRAME: Duration = Duration::from_millis(100);
 
 fn main() -> io::Result<()> {
-    // A file can hardly be called that, so this never shadows an item to send.
-    if env::args().nth(1).as_deref() == Some("--agent") {
-        agent::run();
+    // Files can hardly be called that, so these never shadow an item to send.
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--agent") => agent::run(),
+        Some("--send") => agent::send::run(&args[2..]),
+        _ => {}
     }
     let (tx, rx) = mpsc::channel();
     let backend = Backend::from_env();
@@ -55,7 +59,7 @@ fn main() -> io::Result<()> {
         .and_then(fs::canonicalize)
         .unwrap_or_else(|_| "/".into());
     let mut app = App::new(backend.clone(), tx.clone(), start);
-    app.add_items(env::args().skip(1));
+    app.add_items(args.into_iter().skip(1));
     backend.spawn_agent(tx);
 
     let mut terminal = ratatui::init();

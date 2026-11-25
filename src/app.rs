@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::{env, fs};
 
@@ -449,14 +449,8 @@ impl App {
     }
 
     pub fn cancel(&mut self) {
-        // ponytail: SIGKILL; sharingd drops the operation when its client dies. A SIGINT
-        // handler in the backend calling SFOperationCancel would withdraw prompts cleanly.
         for t in self.transfers.iter().filter(|t| t.running()) {
-            let _ = t
-                .child
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .kill();
+            self.backend.stop(&t.child);
         }
         if let Some(p) = self.pack.as_ref().filter(|p| p.running()) {
             p.job.cancel();
@@ -715,6 +709,10 @@ mod tests {
     use crate::testutil::{fake_backend, recv, written};
 
     /// Records each send's arguments to `args` and reports success.
+    /// A send that waits until told to stop, as the real one does.
+    const SEND_UNTIL_STOPPED: &str = r#"echo '{"event":"connecting"}' >&2
+read _
+echo '{"outcome":"stopped","stage":"connecting","items":[]}'"#;
     const SEND_OK: &str = r#"echo "$@" >> "$(dirname "$0")/args"
 echo '{"event":"connecting"}' >&2
 echo '{"outcome":"finished","items":["a"]}'"#;
@@ -936,10 +934,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         assert_eq!(app.transfers[0].name, "Bob");
         assert_eq!(app.transfers[0].state, "sent 1 item(s)");
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        assert_eq!(
-            args,
-            "send --json --verbose --timeout 300 -- b https://example.com\n"
-        );
+        assert_eq!(args, "--send b https://example.com\n");
     }
 
     #[test]
@@ -964,7 +959,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let mut ids: Vec<String> = fs::read_to_string(tmp.path().join("args"))
             .unwrap()
             .lines()
-            .map(|l| l.split(' ').nth(6).unwrap().to_owned())
+            .map(|l| l.split(' ').nth(1).unwrap().to_owned())
             .collect();
         ids.sort();
         assert_eq!(ids, ["a", "c"]);
@@ -973,10 +968,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     #[test]
     fn second_send_waits_and_cancel_ends_the_first() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, rx) = app(
-            tmp.path(),
-            r#"echo '{"event":"connecting"}' >&2; exec sleep 30"#,
-        );
+        let (mut app, rx) = app(tmp.path(), SEND_UNTIL_STOPPED);
         app.on_msg(scan(&[("a", "Alice")]));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
@@ -1056,7 +1048,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
 
     /// Like SEND_OK, and keeps a copy of the first item (the zip) as `got.zip`.
     const SEND_KEEP: &str = r#"echo "$@" >> "$(dirname "$0")/args"
-cp "$8" "$(dirname "$0")/got.zip"
+cp "$3" "$(dirname "$0")/got.zip"
 echo '{"outcome":"finished","items":["a"]}'"#;
 
     #[test]
@@ -1124,7 +1116,10 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         assert!(app.pack.is_none());
         finish(&mut app, &rx, 1);
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        assert!(args.trim_end().ends_with(&format!("-- a {docs}")), "{args}");
+        assert!(
+            args.trim_end().ends_with(&format!("--send a {docs}")),
+            "{args}"
+        );
     }
 
     #[test]
@@ -1146,7 +1141,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         assert_eq!(app.transfers[0].outcome, Some(Outcome::Sent));
 
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        let sent: Vec<&str> = args.split_whitespace().skip(6).collect();
+        let sent: Vec<&str> = args.split_whitespace().skip(1).collect();
         assert_eq!(sent.len(), 3, "the zip and the URL: {args}");
         assert!(sent[1].ends_with("/Trip.zip"), "{args}");
         assert_eq!(sent[2], "https://example.com");
@@ -1183,7 +1178,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         finish(&mut app, &rx, 1);
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
         assert!(
-            args.trim_end().ends_with("-- a https://example.com"),
+            args.trim_end().ends_with("--send a https://example.com"),
             "{args}"
         );
     }
@@ -1297,7 +1292,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     #[test]
     fn clearing_mid_send_keeps_the_running_rows() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, rx) = app(tmp.path(), "exec sleep 30");
+        let (mut app, rx) = app(tmp.path(), SEND_UNTIL_STOPPED);
         app.on_msg(scan(&[("a", "Alice")]));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);

@@ -1,12 +1,13 @@
-//! The process contracts with the agent and with the `airdrop` binary of zemse/macos-airdrop.
+//! The process contracts with this binary's two other roles (normally this very binary;
+//! `$AIRDROP_TUI_AGENT` in tests).
 //!
-//! The agent (`<agent> --agent`, normally this binary) runs as long as the TUI: every line it
-//! prints on stdout is a snapshot of the room in the shape of `airdrop list --json --debug`,
-//! or `{"error": ...}`; it reads commands on stdin and exits when stdin closes.
-//! `airdrop send --json --verbose` prints one JSON event per line on stderr, mixed with
-//! human-readable lines, and the final report on stdout. Each is its own process: the private
-//! Sharing.framework delivers its callbacks on the main run loop, which the TUI's event loop
-//! also needs, and a crash in private API code stays out of the terminal.
+//! The agent (`--agent`) runs as long as the TUI: every line it prints on stdout is a
+//! snapshot of the room in the shape of `airdrop list --json --debug`, or `{"error": ...}`;
+//! it reads commands on stdin and exits when stdin closes. A send (`--send ID ITEM...`)
+//! prints one JSON event per line on stderr and its report on stdout, and stops the transfer
+//! when stdin closes. Each is its own process: the private Sharing.framework delivers its
+//! callbacks on the main run loop, which the TUI's event loop also needs, and a crash in
+//! private API code stays out of the terminal.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -17,8 +18,6 @@ use std::{env, thread};
 
 use serde_json::{Value, json};
 
-pub const INSTALL_HINT: &str =
-    "cargo install --git https://github.com/zemse/macos-airdrop --rev 6f1a9db --locked";
 /// Wait before starting a new agent after one died; doubled, up to `MAX_RESTART`, while
 /// agents die young (a permanent error should not mean a new process every 2 s).
 const RESTART: Duration = Duration::from_secs(2);
@@ -49,10 +48,9 @@ fn next_restart(prev: Duration, lived: Duration) -> Duration {
         false => RESTART,
     }
 }
-/// The backend's default is 150 s. An AirDrop code (macOS 26.2+, receiver without us in its
-/// contacts) adds a human relay of six digits, so this side never cuts it off; sharingd keeps
-/// its own limits and fails the transfer after 3 wrong codes.
-pub const SEND_TIMEOUT_SECS: &str = "300";
+/// A send asked to stop withdraws the prompt and ends within about 2 s; one still running
+/// after this is killed.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Bytes sent and total bytes of a transfer.
 pub type Progress = (u64, u64);
@@ -102,41 +100,57 @@ pub fn latest_scans(msgs: impl IntoIterator<Item = Msg>) -> Vec<Msg> {
 
 #[derive(Clone, Debug)]
 pub struct Backend {
-    /// `airdrop`, for sends.
-    bin: String,
-    /// What runs as `<agent> --agent`.
-    agent: String,
+    /// What runs as `<exe> --agent` and `<exe> --send`.
+    exe: String,
     /// The running agent's stdin, for commands.
     agent_in: Arc<Mutex<Option<ChildStdin>>>,
     /// `STALL`, shorter in tests.
     stall: Duration,
+    /// `STOP_GRACE`, shorter in tests.
+    grace: Duration,
 }
 
 impl Backend {
-    /// `bin` does both jobs: tests give one script that also answers `--agent`.
-    pub fn new(bin: impl Into<String>) -> Self {
-        let bin = bin.into();
+    pub fn new(exe: impl Into<String>) -> Self {
         Self {
-            agent: bin.clone(),
-            bin,
+            exe: exe.into(),
             agent_in: Arc::default(),
             stall: STALL,
+            grace: STOP_GRACE,
         }
     }
 
-    /// `$AIRDROP_BIN`, else `airdrop` on PATH (other tools ship a binary of the same name);
-    /// `$AIRDROP_TUI_AGENT`, else this very binary, as the agent.
+    /// `$AIRDROP_TUI_AGENT`, else this very binary.
     pub fn from_env() -> Self {
-        let mut b = Self::new(env::var("AIRDROP_BIN").unwrap_or_else(|_| "airdrop".into()));
-        b.agent = env::var("AIRDROP_TUI_AGENT")
-            .ok()
-            .or_else(|| env::current_exe().ok().map(|p| p.display().to_string()))
-            .unwrap_or_else(|| "airdrop-tui".into());
-        b
+        Self::new(
+            env::var("AIRDROP_TUI_AGENT")
+                .ok()
+                .or_else(|| env::current_exe().ok().map(|p| p.display().to_string()))
+                .unwrap_or_else(|| "airdrop-tui".into()),
+        )
     }
 
-    fn spawn_error(&self, e: io::Error) -> String {
-        format!("cannot run {}: {e} (install: {INSTALL_HINT})", self.bin)
+    /// Stops a send started by `send`: closing its stdin makes it cancel the transfer, so the
+    /// receiver's prompt is withdrawn, and report `stopped`. One still running after `grace`
+    /// (stuck in private code) is killed.
+    pub fn stop(&self, child: &Arc<Mutex<Child>>) {
+        let stdin = child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stdin
+            .take();
+        let Some(stdin) = stdin else {
+            return; // Asked already.
+        };
+        drop(stdin);
+        let (child, grace) = (Arc::clone(child), self.grace);
+        thread::spawn(move || {
+            thread::sleep(grace);
+            let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+            }
+        });
     }
 
     /// Asks the agent to remember `name` for receiver `id`, which withholds its own. The
@@ -173,7 +187,7 @@ impl Backend {
     /// Runs one agent to its end and returns why it ended, or `None` once nobody listens.
     fn run_agent(&self, tx: &Sender<Msg>) -> Option<String> {
         let spawned = spawn(
-            Command::new(&self.agent)
+            Command::new(&self.exe)
                 .arg("--agent")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -181,7 +195,7 @@ impl Backend {
         );
         let mut child = match spawned {
             Ok(c) => c,
-            Err(e) => return Some(format!("cannot start discovery ({}): {e}", self.agent)),
+            Err(e) => return Some(format!("cannot start discovery ({}): {e}", self.exe)),
         };
         *self.agent_in.lock().unwrap_or_else(PoisonError::into_inner) = child.stdin.take();
         let err = child.stderr.take().expect("stderr is piped");
@@ -249,8 +263,8 @@ impl Backend {
         }))
     }
 
-    /// Starts `airdrop send` to receiver `id` as transfer `index`. Reports `Stage` messages
-    /// while it runs, then exactly one `Done`. The handle lets the caller kill it.
+    /// Starts `<exe> --send` to receiver `id` as transfer `index`. Reports `Stage` messages
+    /// while it runs, then exactly one `Done`. The handle is for `stop`.
     pub fn send(
         &self,
         index: usize,
@@ -258,24 +272,17 @@ impl Backend {
         items: &[String],
         tx: Sender<Msg>,
     ) -> Result<Arc<Mutex<Child>>, String> {
-        // Items are absolute paths or scheme URLs and `--` ends options: nothing reads as a flag.
+        // The sender takes no options: an ID or item starting with `-` is refused there.
         let mut child = spawn(
-            Command::new(&self.bin)
-                .args([
-                    "send",
-                    "--json",
-                    "--verbose",
-                    "--timeout",
-                    SEND_TIMEOUT_SECS,
-                    "--",
-                    id,
-                ])
+            Command::new(&self.exe)
+                .arg("--send")
+                .arg(id)
                 .args(items)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|e| self.spawn_error(e))?;
+        .map_err(|e| format!("cannot run {}: {e}", self.exe))?;
         let out = child.stdout.take().expect("stdout is piped");
         let err = child.stderr.take().expect("stderr is piped");
         let child = Arc::new(Mutex::new(child));
@@ -341,7 +348,8 @@ pub fn summary(report: &str, last_text: &str) -> (Outcome, String) {
     let n = r["items"].as_array().map_or(0, Vec::len);
     match r["outcome"].as_str() {
         Some("finished") => (Outcome::Sent, format!("sent {n} item(s)")),
-        Some("canceled") => (Outcome::Canceled, "declined or canceled".into()),
+        Some("stopped") => (Outcome::Canceled, "canceled".into()),
+        Some("canceled") => (Outcome::Canceled, "declined or canceled by them".into()),
         Some("timed_out") => (
             Outcome::Failed,
             format!("timed out at {stage} (unreachable or nobody answered)"),
@@ -399,8 +407,10 @@ mod tests {
         let r = |o: &str| format!(r#"{{"outcome":"{o}","stage":"connecting","items":["a","b"]}}"#);
         let sent = (Outcome::Sent, "sent 2 item(s)".to_owned());
         assert_eq!(summary(&r("finished"), ""), sent);
-        let declined = (Outcome::Canceled, "declined or canceled".to_owned());
+        let declined = (Outcome::Canceled, "declined or canceled by them".to_owned());
         assert_eq!(summary(&r("canceled"), ""), declined);
+        let ours = (Outcome::Canceled, "canceled".to_owned());
+        assert_eq!(summary(&r("stopped"), ""), ours);
         let (outcome, text) = summary(&r("timed_out"), "");
         assert_eq!(outcome, Outcome::Failed);
         assert!(text.starts_with("timed out at connecting"));
@@ -526,12 +536,12 @@ exit 1"#,
     }
 
     #[test]
-    fn a_missing_airdrop_says_how_to_install() {
+    fn a_missing_binary_is_an_error_not_a_panic() {
         let (tx, _rx) = mpsc::channel();
-        let e = Backend::new("/nonexistent/airdrop")
+        let e = Backend::new("/nonexistent/airdrop-tui")
             .send(0, "id", &[], tx)
             .unwrap_err();
-        assert!(e.contains(INSTALL_HINT), "{e}");
+        assert!(e.starts_with("cannot run /nonexistent/airdrop-tui"), "{e}");
     }
 
     #[test]
@@ -581,10 +591,7 @@ echo '{"outcome":"finished","items":["a","b"],"stage":"progress"}'"#,
             ]
         );
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        assert_eq!(
-            args.trim(),
-            "send --json --verbose --timeout 300 -- abc123 /tmp/a b https://example.com"
-        );
+        assert_eq!(args.trim(), "--send abc123 /tmp/a b https://example.com");
     }
 
     #[test]
@@ -599,19 +606,50 @@ echo '{"outcome":"finished","items":["a","b"],"stage":"progress"}'"#,
     }
 
     #[test]
-    fn killed_send_ends_with_done() {
+    fn a_stopped_send_cancels_and_reports_it() {
         let tmp = tempfile::tempdir().unwrap();
-        // `exec` so the kill reaches the process holding the pipes, as with the real backend.
+        // Like the real sender: stdin closing means stop.
         let bin = fake_backend(
             tmp.path(),
-            r#"echo '{"event":"connecting"}' >&2; exec sleep 30"#,
+            r#"echo '{"event":"waiting_for_answer"}' >&2
+read _
+echo stdin-closed > "$(dirname "$0")/stopped"
+echo '{"outcome":"stopped","stage":"waiting_for_answer","items":[]}'"#,
         );
         let (tx, rx) = mpsc::channel();
-        let child = Backend::new(bin).send(0, "id", &[], tx).unwrap();
+        let b = Backend::new(bin);
+        let child = b.send(0, "id", &[], tx).unwrap();
         assert!(matches!(recv(&rx), Msg::Stage { .. }));
-        child.lock().unwrap().kill().unwrap();
+        let early = rx.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "it must wait to be told: {early:?}");
+        b.stop(&child);
+        b.stop(&child); // A second ask changes nothing.
+        let done = recv(&rx);
+        assert!(
+            matches!(&done, Msg::Done { outcome: Outcome::Canceled, summary, .. } if summary == "canceled"),
+            "{done:?}"
+        );
+        assert_eq!(written(&tmp.path().join("stopped")).trim(), "stdin-closed");
+    }
+
+    #[test]
+    fn a_send_that_ignores_stop_is_killed_after_the_grace() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `exec` so the kill reaches the process holding the pipes, as with the real sender.
+        let bin = fake_backend(
+            tmp.path(),
+            r#"echo '{"event":"connecting"}' >&2; exec sleep 120"#,
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut b = Backend::new(bin);
+        b.grace = Duration::from_millis(200);
+        let child = b.send(0, "id", &[], tx).unwrap();
+        assert!(matches!(recv(&rx), Msg::Stage { .. }));
+        b.stop(&child);
+        // Long before the sleep would end by itself.
+        let done = rx.recv_timeout(Duration::from_secs(20)).expect("killed");
         assert!(matches!(
-            recv(&rx),
+            done,
             Msg::Done { outcome: Outcome::Canceled, summary, .. } if summary == "canceled"
         ));
     }

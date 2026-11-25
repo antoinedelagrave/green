@@ -13,13 +13,18 @@
 //!
 //! Lifecycle: stdin closing means the TUI is gone, and so does a failed write to stdout;
 //! either ends the agent.
+//!
+//! Sending lives here too, as `send`: `airdrop-tui --send`, a process per transfer, built on
+//! the same private framework bindings (`sharing`).
 
 mod ble;
 mod caps;
+mod cf;
 mod dnssd;
 mod known;
 mod probe;
 mod room;
+pub mod send;
 mod sharing;
 
 use std::cell::{Cell, RefCell};

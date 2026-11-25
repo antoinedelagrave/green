@@ -18,7 +18,7 @@ const COLS: u16 = 110;
 /// Only bounds a failing test; macOS checks new fake scripts on first run, slow under load.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Stands in for both `airdrop` (sends) and the agent (`--agent`), so the tests never touch
+/// Stands in for this binary's other roles, the agent (`--agent`) and sends, so the tests never touch
 /// AirDrop. The agent prints one snapshot and lives until the TUI closes its stdin; no
 /// `exec`, so the shell keeps stdout open (a closed stdout means a dead agent).
 const FAKE_BACKEND: &str = r#"#!/bin/sh
@@ -58,7 +58,6 @@ impl Tui {
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_airdrop-tui"));
         cmd.args(args);
         cmd.cwd(dir);
-        cmd.env("AIRDROP_BIN", &backend);
         cmd.env("AIRDROP_TUI_AGENT", &backend);
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
@@ -147,7 +146,7 @@ fn scan_mark_paste_send_quit() {
     tui.wait_for("sent 2 item(s)");
     let args = fs::read_to_string(dir.join("args")).unwrap();
     let expected = format!(
-        "send --json --verbose --timeout 300 -- aaaa00000001 {} {}",
+        "--send aaaa00000001 {} {}",
         dir.join("note.txt").display(),
         dir.join("My Photo.heic").display()
     );

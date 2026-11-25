@@ -799,8 +799,8 @@ exec sleep 30"#,
         let bin = fake_backend(
             tmp.path(),
             r#"case "$*" in
-  *"-- a "*) echo '{"outcome":"finished","items":["x"]}' ;;
-  *"-- b "*) echo '{"outcome":"canceled"}'; exit 3 ;;
+  *"--send a "*) echo '{"outcome":"finished","items":["x"]}' ;;
+  *"--send b "*) echo '{"outcome":"canceled"}'; exit 3 ;;
   *) echo '{"outcome":"failed","stage":"connecting","error":{"E":{"description":"boom"}}}'; exit 1 ;;
 esac"#,
         );
