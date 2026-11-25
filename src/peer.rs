@@ -35,6 +35,7 @@ impl Peer {
             (None, Some(k)) => format!("{k} (remembered)"),
             // Contacts Only receivers answer but withhold their name.
             (None, None) if replied => "(name hidden: Contacts Only)".into(),
+            (None, None) if p["probing"] == true => "(asking...)".into(),
             _ => "(no reply)".into(),
         };
         Peer {
@@ -187,6 +188,7 @@ mod tests {
             "(name hidden: Contacts Only)"
         );
         assert_eq!(label(json!({"raw": {"discover": null}})), "(no reply)");
+        assert_eq!(label(json!({"probing": true})), "(asking...)");
     }
 
     #[test]

@@ -15,12 +15,16 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 const ROWS: u16 = 30;
 const COLS: u16 = 110;
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Only bounds a failing test; macOS checks new fake scripts on first run, slow under load.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Stands in for both `airdrop` (sends) and the agent (`--agent`), so the tests never touch
+/// AirDrop. The agent prints one snapshot and lives until the TUI closes its stdin; no
+/// `exec`, so the shell keeps stdout open (a closed stdout means a dead agent).
 const FAKE_BACKEND: &str = r#"#!/bin/sh
-if [ "$1" = list ]; then
-  sleep 1
+if [ "$1" = --agent ]; then
   echo '{"peers":[{"id":"aaaa00000001","name":"Fake iPhone","mode":"everyone","raw":{"discover":{}}}]}'
+  cat > /dev/null
   exit 0
 fi
 echo "$@" > "$(dirname "$0")/args"
@@ -55,6 +59,7 @@ impl Tui {
         cmd.args(args);
         cmd.cwd(dir);
         cmd.env("AIRDROP_BIN", &backend);
+        cmd.env("AIRDROP_TUI_AGENT", &backend);
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 
@@ -139,7 +144,7 @@ fn scan_mark_paste_send_quit() {
     tui.wait_for("Items (2)");
 
     tui.send("\r");
-    tui.wait_for("Fake iPhone  sent 2 item(s)");
+    tui.wait_for("sent 2 item(s)");
     let args = fs::read_to_string(dir.join("args")).unwrap();
     let expected = format!(
         "send --json --verbose --timeout 300 -- aaaa00000001 {} {}",
@@ -147,6 +152,11 @@ fn scan_mark_paste_send_quit() {
         dir.join("My Photo.heic").display()
     );
     assert_eq!(args.trim(), expected);
+    assert!(
+        !tui.contents().contains("discovery stopped"),
+        "the agent must outlive a send:\n{}",
+        tui.contents()
+    );
 
     tui.send("q");
     assert!(tui.wait_exit(), "non-zero exit");

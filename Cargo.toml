@@ -3,13 +3,22 @@ name = "airdrop-tui"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Terminal UI for AirDrop on macOS, over the `airdrop` binary of zemse/macos-airdrop"
+description = "Terminal UI for AirDrop on macOS, with continuous discovery; sends through zemse/macos-airdrop"
 readme = "README.md"
 publish = false
 
 [dependencies]
+core-foundation = "0.10.1"
+native-tls = "0.2.18"
+objc2 = "0.6.4"
+objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = ["std", "CBCentralManager", "CBManager", "CBPeripheral", "CBPeer", "CBAdvertisementData", "CBCentralManagerConstants", "CBUUID"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSDictionary", "NSValue", "NSUUID", "NSObject", "NSArray"] }
+# Exact: the event reader (depth check before parsing, probe.rs) is unstable API.
+plist = { version = "=1.10.4", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 ratatui = "0.30"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6.5"
 
 [dev-dependencies]
 portable-pty = "0.9"

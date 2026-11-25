@@ -1,24 +1,54 @@
-//! The process contract with the `airdrop` binary from zemse/macos-airdrop.
+//! The process contracts with the agent and with the `airdrop` binary of zemse/macos-airdrop.
 //!
-//! `airdrop list --json` prints one JSON document on stdout. `airdrop send --json --verbose`
-//! prints one JSON event per line on stderr, mixed with human-readable lines, and the final
-//! report on stdout. Every call is its own process: the private Sharing.framework delivers its
-//! callbacks on the main run loop, which the TUI's event loop also needs, and a crash in
-//! private API code stays out of the terminal.
+//! The agent (`<agent> --agent`, normally this binary) runs as long as the TUI: every line it
+//! prints on stdout is a snapshot of the room in the shape of `airdrop list --json --debug`,
+//! or `{"error": ...}`; it reads commands on stdin and exits when stdin closes.
+//! `airdrop send --json --verbose` prints one JSON event per line on stderr, mixed with
+//! human-readable lines, and the final report on stdout. Each is its own process: the private
+//! Sharing.framework delivers its callbacks on the main run loop, which the TUI's event loop
+//! also needs, and a crash in private API code stays out of the terminal.
 
-use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const INSTALL_HINT: &str =
     "cargo install --git https://github.com/zemse/macos-airdrop --rev 6f1a9db --locked";
-const SCAN_SECS: &str = "4";
+/// Wait before starting a new agent after one died; doubled, up to `MAX_RESTART`, while
+/// agents die young (a permanent error should not mean a new process every 2 s).
+const RESTART: Duration = Duration::from_secs(2);
+const MAX_RESTART: Duration = Duration::from_secs(60);
+/// An agent that lived this long died of something new: back to `RESTART`.
+const YOUNG: Duration = Duration::from_secs(10);
+/// The agent prints at least every second; this much silence means it is stuck.
+const STALL: Duration = Duration::from_secs(10);
+/// Allowed before the first line instead: macOS checks a new or updated binary on its first
+/// launch, which took seconds on a loaded machine.
+const STARTUP: Duration = Duration::from_secs(30);
+
+/// Held around every child spawn. On macOS, std creates a pipe and marks it close-on-exec in
+/// two steps, so a child spawned on another thread in between would inherit the other
+/// child's pipe: then an agent may never see its stdin close, or a send never end.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+/// Spawns `cmd` under `SPAWN`.
+pub fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    cmd.spawn()
+}
+
+/// How long to wait before the next agent, after one that ran for `lived`.
+fn next_restart(prev: Duration, lived: Duration) -> Duration {
+    match lived < YOUNG {
+        true => (prev * 2).clamp(RESTART, MAX_RESTART),
+        false => RESTART,
+    }
+}
 /// The backend's default is 150 s. An AirDrop code (macOS 26.2+, receiver without us in its
 /// contacts) adds a human relay of six digits, so this side never cuts it off; sharingd keeps
 /// its own limits and fails the transfer after 3 wrong codes.
@@ -57,73 +87,166 @@ pub enum Msg {
     },
 }
 
+/// Messages in order, with each run of snapshots cut to its last: every snapshot is the
+/// whole room, so a backlog (the UI busy, a stalled terminal) is worth only the newest.
+pub fn latest_scans(msgs: impl IntoIterator<Item = Msg>) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::new();
+    for m in msgs {
+        if let (Msg::Scan(Ok(_)), Some(Msg::Scan(Ok(_)))) = (&m, out.last()) {
+            out.pop();
+        }
+        out.push(m);
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Backend {
+    /// `airdrop`, for sends.
     bin: String,
+    /// What runs as `<agent> --agent`.
+    agent: String,
+    /// The running agent's stdin, for commands.
+    agent_in: Arc<Mutex<Option<ChildStdin>>>,
+    /// `STALL`, shorter in tests.
+    stall: Duration,
 }
 
 impl Backend {
+    /// `bin` does both jobs: tests give one script that also answers `--agent`.
     pub fn new(bin: impl Into<String>) -> Self {
-        Self { bin: bin.into() }
+        let bin = bin.into();
+        Self {
+            agent: bin.clone(),
+            bin,
+            agent_in: Arc::default(),
+            stall: STALL,
+        }
     }
 
-    /// `$AIRDROP_BIN`, else `airdrop` on PATH (other tools ship a binary of the same name).
+    /// `$AIRDROP_BIN`, else `airdrop` on PATH (other tools ship a binary of the same name);
+    /// `$AIRDROP_TUI_AGENT`, else this very binary, as the agent.
     pub fn from_env() -> Self {
-        Self::new(env::var("AIRDROP_BIN").unwrap_or_else(|_| "airdrop".into()))
+        let mut b = Self::new(env::var("AIRDROP_BIN").unwrap_or_else(|_| "airdrop".into()));
+        b.agent = env::var("AIRDROP_TUI_AGENT")
+            .ok()
+            .or_else(|| env::current_exe().ok().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| "airdrop-tui".into());
+        b
     }
 
     fn spawn_error(&self, e: io::Error) -> String {
         format!("cannot run {}: {e} (install: {INSTALL_HINT})", self.bin)
     }
 
-    /// One discovery pass: Bonjour browse for SCAN_SECS, then the backend asks each receiver
-    /// about itself (up to 4 s more). `--debug` adds every Apple device heard over Bluetooth.
-    pub fn scan(&self) -> Result<Value, String> {
-        let out = Command::new(&self.bin)
-            .args(["list", "--json", "--wait", SCAN_SECS, "--debug"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| self.spawn_error(e))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-        }
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("bad list output: {e}"))
-    }
-
-    /// Remembers `name` for receiver `id` (`airdrop name`, stored in ~/.airdrop/known.json).
-    /// The backend shows it, marked remembered, while the receiver withholds its own name; it
-    /// matches the receiver again by its link-local address, which can rotate.
+    /// Asks the agent to remember `name` for receiver `id`, which withholds its own. The
+    /// agent keeps it in ~/.airdrop/known.json and the next snapshot shows it.
     pub fn name(&self, id: &str, name: &str) -> Result<(), String> {
-        let out = Command::new(&self.bin)
-            .args(["name", "--", id, name])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| self.spawn_error(e))?;
-        match out.status.success() {
-            true => Ok(()),
-            false => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
-        }
+        let mut slot = self.agent_in.lock().unwrap_or_else(PoisonError::into_inner);
+        let stdin = slot.as_mut().ok_or("discovery is not running")?;
+        // One write of the whole line: the agent reads lines.
+        let line = format!("{}\n", json!({"label": {"id": id, "name": name}}));
+        stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("cannot reach discovery: {e}"))
     }
 
-    /// Rescans back to back on its own thread until the receiving end hangs up. Idles while
-    /// `paused` is set (transfers running: both open an SFBrowser in sharingd).
-    pub fn spawn_scanner(self, tx: Sender<Msg>, paused: Arc<AtomicBool>) {
+    /// Keeps an agent running on its own thread until the receiving end hangs up, sending a
+    /// `Scan` per snapshot; when one dies or hangs, says why and starts another.
+    pub fn spawn_agent(self, tx: Sender<Msg>) {
         thread::spawn(move || {
+            let mut wait = Duration::ZERO;
             loop {
-                if paused.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                let res = self.scan();
-                let failed = res.is_err();
-                if tx.send(Msg::Scan(res)).is_err() {
+                let started = Instant::now();
+                let Some(why) = self.run_agent(&tx) else {
+                    return;
+                };
+                if tx.send(Msg::Scan(Err(why))).is_err() {
                     return;
                 }
-                if failed {
-                    thread::sleep(Duration::from_secs(5));
+                wait = next_restart(wait, started.elapsed());
+                thread::sleep(wait);
+            }
+        });
+    }
+
+    /// Runs one agent to its end and returns why it ended, or `None` once nobody listens.
+    fn run_agent(&self, tx: &Sender<Msg>) -> Option<String> {
+        let spawned = spawn(
+            Command::new(&self.agent)
+                .arg("--agent")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => return Some(format!("cannot start discovery ({}): {e}", self.agent)),
+        };
+        *self.agent_in.lock().unwrap_or_else(PoisonError::into_inner) = child.stdin.take();
+        let err = child.stderr.take().expect("stderr is piped");
+        // Drained on the side, so a chatty agent never blocks on a full pipe; only the last
+        // line is kept, as the agent may run for days.
+        let stderr = thread::spawn(move || {
+            BufReader::new(err)
+                .lines()
+                .map_while(Result::ok)
+                .filter(|l| !l.trim().is_empty())
+                .last()
+        });
+        // Read on the side too, so silence can be timed.
+        let out = child.stdout.take().expect("stdout is piped");
+        let (lines_tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if lines_tx.send(line).is_err() {
+                    return;
                 }
             }
         });
+        let mut why = None;
+        let mut started = false;
+        loop {
+            let silence = if started { self.stall } else { STARTUP };
+            let line = match lines.recv_timeout(silence) {
+                Ok(line) => {
+                    started = true;
+                    line
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    why = Some("discovery stopped responding".to_owned());
+                    let _ = child.kill();
+                    break;
+                }
+            };
+            let msg = match serde_json::from_str::<Value>(&line) {
+                Ok(v) => match v["error"].as_str() {
+                    // It exits right after; reported once, below.
+                    Some(e) => {
+                        why = Some(e.to_owned());
+                        continue;
+                    }
+                    None => Msg::Scan(Ok(v)),
+                },
+                Err(e) => Msg::Scan(Err(format!("bad snapshot from discovery: {e}"))),
+            };
+            if tx.send(msg).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        *self.agent_in.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let status = child.wait();
+        let last = stderr.join().ok().flatten();
+        Some(why.unwrap_or_else(|| match last {
+            Some(last) => format!("discovery stopped: {last}"),
+            None => format!(
+                "discovery stopped ({})",
+                status.map_or("?".into(), |s| s.to_string())
+            ),
+        }))
     }
 
     /// Starts `airdrop send` to receiver `id` as transfer `index`. Reports `Stage` messages
@@ -136,22 +259,23 @@ impl Backend {
         tx: Sender<Msg>,
     ) -> Result<Arc<Mutex<Child>>, String> {
         // Items are absolute paths or scheme URLs and `--` ends options: nothing reads as a flag.
-        let mut child = Command::new(&self.bin)
-            .args([
-                "send",
-                "--json",
-                "--verbose",
-                "--timeout",
-                SEND_TIMEOUT_SECS,
-                "--",
-                id,
-            ])
-            .args(items)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| self.spawn_error(e))?;
+        let mut child = spawn(
+            Command::new(&self.bin)
+                .args([
+                    "send",
+                    "--json",
+                    "--verbose",
+                    "--timeout",
+                    SEND_TIMEOUT_SECS,
+                    "--",
+                    id,
+                ])
+                .args(items)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|e| self.spawn_error(e))?;
         let out = child.stdout.take().expect("stdout is piped");
         let err = child.stderr.take().expect("stderr is piped");
         let child = Arc::new(Mutex::new(child));
@@ -239,7 +363,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::testutil::{fake_backend, recv};
+    use crate::testutil::{fake_backend, recv, written};
 
     #[test]
     fn parses_events() {
@@ -303,49 +427,133 @@ mod tests {
     }
 
     #[test]
-    fn scan_returns_backend_json() {
+    fn agent_streams_snapshots_and_is_restarted() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = fake_backend(
             tmp.path(),
-            r#"[ "$*" = "list --json --wait 4 --debug" ] && echo '{"peers":[]}'"#,
+            r#"[ "$1" = --agent ] || exit 9
+echo '{"peers":[]}'
+echo 'not json'
+echo '{"error":"Bonjour browse failed"}'
+exit 1"#,
         );
+        let (tx, rx) = mpsc::channel();
+        Backend::new(bin).spawn_agent(tx);
+        assert!(matches!(recv(&rx), Msg::Scan(Ok(v)) if v["peers"] == json!([])));
+        assert!(matches!(recv(&rx), Msg::Scan(Err(e)) if e.starts_with("bad snapshot")));
+        assert!(matches!(recv(&rx), Msg::Scan(Err(e)) if e == "Bonjour browse failed"));
+        // A new agent, after RESTART.
+        assert!(matches!(recv(&rx), Msg::Scan(Ok(_))));
+    }
+
+    #[test]
+    fn a_backlog_of_snapshots_is_worth_its_newest() {
+        let scan = |n: u64| Msg::Scan(Ok(json!({"n": n})));
+        let msgs = vec![
+            scan(1),
+            scan(2),
+            Msg::Scan(Err("e".into())),
+            scan(3),
+            scan(4),
+        ];
+        let got: Vec<String> = latest_scans(msgs)
+            .iter()
+            .map(|m| format!("{m:?}"))
+            .collect();
+        assert_eq!(got.len(), 3);
+        assert!(
+            got[0].contains("Number(2)")
+                && got[1].contains("\"e\"")
+                && got[2].contains("Number(4)"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_silent_agent_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `exec`: sleep keeps stdout open and says nothing, like a hung agent. However slow the
+        // fake is to start (seconds on a loaded Mac), the window only opens at its first line.
+        let bin = fake_backend(tmp.path(), r#"echo '{"peers":[]}'; exec sleep 30"#);
+        let mut b = Backend::new(bin);
+        b.stall = Duration::from_millis(300);
+        let (tx, rx) = mpsc::channel();
+        b.spawn_agent(tx);
+        let first = recv(&rx);
+        assert!(matches!(first, Msg::Scan(Ok(_))), "{first:?}");
+        let then = recv(&rx);
+        assert!(
+            matches!(&then, Msg::Scan(Err(e)) if e == "discovery stopped responding"),
+            "{then:?}"
+        );
+    }
+
+    #[test]
+    fn agents_that_die_young_are_restarted_ever_more_slowly() {
+        let young = Duration::from_secs(1);
+        let waits: Vec<u64> =
+            std::iter::successors(Some(Duration::ZERO), |w| Some(next_restart(*w, young)))
+                .skip(1)
+                .take(7)
+                .map(|w| w.as_secs())
+                .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60]);
         assert_eq!(
-            Backend::new(bin).scan().unwrap(),
-            serde_json::json!({"peers": []})
+            next_restart(MAX_RESTART, YOUNG),
+            RESTART,
+            "a long life resets it"
         );
     }
 
     #[test]
-    fn scan_reports_backend_failure() {
+    fn a_dead_agent_says_why() {
         let tmp = tempfile::tempdir().unwrap();
-        let bin = fake_backend(tmp.path(), "echo 'Bluetooth access denied' >&2; exit 1");
+        let bin = fake_backend(tmp.path(), "echo 'thread main panicked' >&2; exit 101");
+        let (tx, rx) = mpsc::channel();
+        let backend = Backend::new(bin);
+        backend.clone().spawn_agent(tx);
+        assert!(
+            matches!(recv(&rx), Msg::Scan(Err(e)) if e == "discovery stopped: thread main panicked")
+        );
+        // Its stdin went with it: a label now says so instead of vanishing into a dead pipe.
         assert_eq!(
-            Backend::new(bin).scan().unwrap_err(),
-            "Bluetooth access denied"
+            backend.name("a", "Mum").unwrap_err(),
+            "discovery is not running"
         );
+        let (tx, rx) = mpsc::channel();
+        Backend::new("/nonexistent/agent").spawn_agent(tx);
+        assert!(matches!(recv(&rx), Msg::Scan(Err(e)) if e.starts_with("cannot start discovery")));
     }
 
     #[test]
-    fn names_a_receiver() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bin = fake_backend(tmp.path(), r#"echo "$@" > "$(dirname "$0")/args""#);
-        Backend::new(bin).name("abc123", "Mum's iPhone").unwrap();
-        let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        assert_eq!(args.trim(), "name -- abc123 Mum's iPhone");
-    }
-
-    #[test]
-    fn naming_reports_backend_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bin = fake_backend(tmp.path(), "echo 'cannot write known.json' >&2; exit 1");
-        let e = Backend::new(bin).name("a", "b").unwrap_err();
-        assert_eq!(e, "cannot write known.json");
-    }
-
-    #[test]
-    fn missing_binary_says_how_to_install() {
-        let e = Backend::new("/nonexistent/airdrop").scan().unwrap_err();
+    fn a_missing_airdrop_says_how_to_install() {
+        let (tx, _rx) = mpsc::channel();
+        let e = Backend::new("/nonexistent/airdrop")
+            .send(0, "id", &[], tx)
+            .unwrap_err();
         assert!(e.contains(INSTALL_HINT), "{e}");
+    }
+
+    #[test]
+    fn labels_go_to_the_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_backend(
+            tmp.path(),
+            // No `exec`: the shell keeps stdout open, as a live agent does.
+            r#"echo '{"peers":[]}'; cat > "$(dirname "$0")/commands""#,
+        );
+        let b = Backend::new(bin);
+        assert_eq!(b.name("a", "Mum").unwrap_err(), "discovery is not running");
+        let (tx, rx) = mpsc::channel();
+        b.clone().spawn_agent(tx);
+        assert!(matches!(recv(&rx), Msg::Scan(Ok(_))));
+        b.name("abc123", "Mum's iPhone").unwrap();
+        let got = written(&tmp.path().join("commands"));
+        let cmd: Value = serde_json::from_str(got.trim()).unwrap();
+        assert_eq!(
+            cmd,
+            json!({"label": {"id": "abc123", "name": "Mum's iPhone"}})
+        );
     }
 
     #[test]

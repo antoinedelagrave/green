@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -102,6 +101,8 @@ pub struct App {
     pub scan_note: String,
     /// Why the last scan failed; cleared by the next good one.
     pub scan_error: Option<String>,
+    /// Why discovery cannot save names, as the last snapshot said.
+    store_error: Option<String>,
     /// Receiver IDs; an ID that changes between scans drops its mark.
     pub marked: HashSet<String>,
     pub view: View,
@@ -134,8 +135,6 @@ pub struct App {
     /// Where the current batch's zip lives; removed once the batch is over.
     scratch: Option<PathBuf>,
     tools: archive::Tools,
-    /// Set while any transfer runs; the scanner idles meanwhile.
-    pub sending: Arc<AtomicBool>,
     pub quit: bool,
 }
 
@@ -149,6 +148,7 @@ impl App {
             scanned: false,
             scan_note: String::new(),
             scan_error: None,
+            store_error: None,
             marked: HashSet::new(),
             view: View::Receivers,
             nearby: Vec::new(),
@@ -171,7 +171,6 @@ impl App {
             pending: None,
             scratch: None,
             tools: archive::Tools::default(),
-            sending: Arc::new(AtomicBool::new(false)),
             quit: false,
         }
     }
@@ -294,6 +293,15 @@ impl App {
                     Some(n) if n > 0 => format!(" {n} likely hiding (Contacts Only) "),
                     _ => String::new(),
                 };
+                // Said once per new problem: labels then live only until discovery restarts.
+                let store_error = scan["store_error"].as_str().map(str::to_owned);
+                if let Some(e) = store_error
+                    .as_ref()
+                    .filter(|e| Some(*e) != self.store_error.as_ref())
+                {
+                    self.warn(format!("names cannot be saved: {e}"));
+                }
+                self.store_error = store_error;
             }
             Msg::Scan(Err(e)) => self.scan_error = Some(e),
             Msg::Stage {
@@ -321,10 +329,6 @@ impl App {
                 if let Some(t) = self.transfers.get_mut(index) {
                     (t.state, t.progress, t.outcome) = (summary, None, Some(outcome));
                 }
-                self.sending.store(
-                    self.transfers.iter().any(Transfer::running),
-                    Ordering::Relaxed,
-                );
                 if !self.busy() {
                     self.cleanup();
                 }
@@ -442,8 +446,6 @@ impl App {
                 Err(e) => self.warn(e),
             }
         }
-        self.sending
-            .store(!self.transfers.is_empty(), Ordering::Relaxed);
     }
 
     pub fn cancel(&mut self) {
@@ -710,7 +712,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testutil::{fake_backend, recv};
+    use crate::testutil::{fake_backend, recv, written};
 
     /// Records each send's arguments to `args` and reports success.
     const SEND_OK: &str = r#"echo "$@" >> "$(dirname "$0")/args"
@@ -929,12 +931,10 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
-        assert!(app.sending.load(Ordering::Relaxed));
         assert_eq!((app.status.as_str(), app.status_warn), (CODE_HINT, false));
         finish(&mut app, &rx, 1);
         assert_eq!(app.transfers[0].name, "Bob");
         assert_eq!(app.transfers[0].state, "sent 1 item(s)");
-        assert!(!app.sending.load(Ordering::Relaxed));
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
         assert_eq!(
             args,
@@ -989,7 +989,6 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         finish(&mut app, &rx, 1);
         assert_eq!(app.transfers[0].state, "canceled");
         assert_eq!(app.transfers[0].outcome, Some(Outcome::Canceled));
-        assert!(!app.sending.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1002,7 +1001,6 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         press(&mut app, KeyCode::Enter);
         assert!(app.transfers.is_empty());
         assert!(app.status.contains("cannot run /nonexistent/airdrop"));
-        assert!(!app.sending.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1338,7 +1336,16 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     #[test]
     fn n_remembers_a_name_for_a_hidden_receiver() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _rx) = app(tmp.path(), r#"echo "$@" > "$(dirname "$0")/args""#);
+        let (tx, rx) = mpsc::channel();
+        let bin = fake_backend(
+            tmp.path(),
+            // No `exec`: the shell keeps stdout open, as a live agent does.
+            r#"echo '{"peers":[]}'; cat > "$(dirname "$0")/commands""#,
+        );
+        let backend = Backend::new(bin);
+        backend.clone().spawn_agent(tx.clone());
+        assert!(matches!(recv(&rx), Msg::Scan(Ok(_))), "the agent runs");
+        let mut app = App::new(backend, tx, fs::canonicalize(tmp.path()).unwrap());
         app.on_msg(scan_hidden());
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('n'));
@@ -1350,8 +1357,8 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.prompt, None);
         assert_eq!(selected_name(&app), Some("Mum's iPhone (remembered)"));
-        let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        assert_eq!(args.trim(), "name -- h Mum's iPhone");
+        let cmd = written(&tmp.path().join("commands"));
+        assert_eq!(cmd.trim(), r#"{"label":{"id":"h","name":"Mum's iPhone"}}"#);
 
         press(&mut app, KeyCode::Char('n'));
         assert_eq!(
@@ -1381,7 +1388,8 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     #[test]
     fn a_failed_label_says_why() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _rx) = app(tmp.path(), "echo 'read-only file system' >&2; exit 1");
+        // Discovery is not running, so nobody can take the name.
+        let (mut app, _rx) = app(tmp.path(), "exit 1");
         app.on_msg(scan_hidden());
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('n'));
@@ -1389,9 +1397,31 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.status,
-            "could not remember the name: read-only file system"
+            "could not remember the name: discovery is not running"
         );
         assert_eq!(selected_name(&app), Some("(name hidden: Contacts Only)"));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_saved_is_reported_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = app(tmp.path(), "exit 1");
+        let snapshot = || {
+            Msg::Scan(Ok(
+                json!({"peers": [], "store_error": "cannot write known.json: read-only"}),
+            ))
+        };
+        app.on_msg(snapshot());
+        assert_eq!(
+            (app.status.as_str(), app.status_warn),
+            (
+                "names cannot be saved: cannot write known.json: read-only",
+                true
+            )
+        );
+        app.note("later news");
+        app.on_msg(snapshot());
+        assert_eq!(app.status, "later news", "not repeated every second");
     }
 
     #[test]

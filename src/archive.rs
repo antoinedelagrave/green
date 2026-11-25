@@ -182,12 +182,12 @@ fn run(
             if canceled.load(Ordering::Relaxed) {
                 return Err("canceled".into());
             }
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("cannot run {program}: {e}"))?;
+            let mut child = crate::backend::spawn(
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped()),
+            )
+            .map_err(|e| format!("cannot run {program}: {e}"))?;
             let err = child.stderr.take();
             *slot = Some(child);
             err

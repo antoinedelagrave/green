@@ -1,11 +1,13 @@
 //! airdrop-tui: a terminal UI for AirDrop on macOS.
 //!
-//! Discovery and transfer are done by the `airdrop` binary of zemse/macos-airdrop, run as a
-//! subprocess (see `backend`). The main thread owns the `App` and loops draw, input, drain;
-//! the scanner and one reader per transfer run on their own threads and report through a
-//! channel.
+//! Discovery is done by the agent, this same binary run as `airdrop-tui --agent` in a child
+//! process that streams snapshots of the room (see `agent`). Transfers are still done by the
+//! `airdrop` binary of zemse/macos-airdrop, one process per send (see `backend`). The main
+//! thread owns the `App` and loops draw, input, drain; the agent's reader and one reader per
+//! transfer run on their own threads and report through a channel.
 //!
-//! - `backend`: process contract with `airdrop` (commands, JSON events, reports)
+//! - `agent`: the discovery process (Bonjour, `/Discover`, Bluetooth), behind `--agent`
+//! - `backend`: process contracts with the agent and with `airdrop`
 //! - `archive`: zipping folders before they are sent
 //! - `peer`: receivers from a scan, their details and the filter match
 //! - `nearby`: Apple devices heard over Bluetooth, and what they broadcast
@@ -14,6 +16,7 @@
 //! - `app`: state and key handling
 //! - `ui`: drawing
 
+mod agent;
 mod app;
 mod archive;
 mod backend;
@@ -42,6 +45,10 @@ use backend::{Backend, Msg};
 const FRAME: Duration = Duration::from_millis(100);
 
 fn main() -> io::Result<()> {
+    // A file can hardly be called that, so this never shadows an item to send.
+    if env::args().nth(1).as_deref() == Some("--agent") {
+        agent::run();
+    }
     let (tx, rx) = mpsc::channel();
     let backend = Backend::from_env();
     let start = env::current_dir()
@@ -49,7 +56,7 @@ fn main() -> io::Result<()> {
         .unwrap_or_else(|_| "/".into());
     let mut app = App::new(backend.clone(), tx.clone(), start);
     app.add_items(env::args().skip(1));
-    backend.spawn_scanner(tx, app.sending.clone());
+    backend.spawn_agent(tx);
 
     let mut terminal = ratatui::init();
     // ratatui's hook restores the screen on panic; also stop bracketed paste, or the shell
@@ -77,7 +84,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>) -> io:
                 _ => {}
             }
         }
-        while let Ok(m) = rx.try_recv() {
+        for m in backend::latest_scans(rx.try_iter()) {
             app.on_msg(m);
         }
     }
