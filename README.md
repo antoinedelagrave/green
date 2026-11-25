@@ -45,6 +45,11 @@ model, codec, address...).
 Files dropped on the terminal window are added. Picked files and folders are sent as they
 are, a folder as a folder.
 
+**Transfers.** Each row draws the link between your antenna and the receiver's: waves that
+die out while connecting, a `?` blinking at their end while their prompt is up, then packets
+crossing while the bytes received pile up at their end. That pile is the progress bar. The
+stage and the pile come from the backend; the motion runs on the TUI's clock.
+
 **Zipping the payload.** `z` asks for a name (default: the lone item's name, or `Archive`
 as in Finder) and from then on every picked file and folder is sent as one `Name.zip`,
 which unzips to a folder `Name/` holding them. URLs cannot go in a zip and are sent beside
@@ -130,3 +135,10 @@ render frames with Ratatui's `TestBackend`; the end-to-end tests run the binary 
 pseudo-terminal to cover terminal setup, crossterm's key and paste decoding, and terminal
 restore on exit. Sending to a real device, the AirDrop code alert and Contacts Only
 discovery need people and devices and are checked by hand.
+
+## Acknowledgements
+
+Discovery and transfer are done by [macos-airdrop](https://github.com/zemse/macos-airdrop)
+by Soham Zemse (MIT license): the reverse engineering of AirDrop's private Sharing.framework
+API, the `/Discover` probe and the Continuity decoding of Bluetooth advertisements all come
+from it. airdrop-tui is a front end to it.

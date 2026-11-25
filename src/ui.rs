@@ -14,8 +14,8 @@ use ratatui::widgets::{Block, BorderType, List, ListItem, Paragraph, Wrap};
 
 use std::path::Path;
 
-use crate::app::{App, Pack, Prompt, Transfer, View};
-use crate::backend::Outcome;
+use crate::app::{App, Link, Pack, Prompt, Transfer, View};
+use crate::backend::{Outcome, Progress};
 use crate::nearby::Device;
 
 /// Keys, labels, the active pane, progress.
@@ -65,6 +65,10 @@ const BROWSER_HELP: &[(&str, &str)] = &[
 ];
 const MAX_TRANSFER_ROWS: usize = 6;
 const BAR_WIDTH: usize = 20;
+/// The animation moves one cell per tick.
+const TICK_MS: u128 = 100;
+/// Cells between two packets in flight.
+const PACKET_GAP: usize = 4;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let rows =
@@ -411,26 +415,64 @@ fn pack_row(p: &Pack) -> ListItem<'_> {
     ListItem::new(Line::from(line))
 }
 
+/// Our antenna, BAR_WIDTH cells of air, the receiver's antenna. What it draws is real: the
+/// backend's stage, and the bytes received piled up at the receiver's end. Only the motion
+/// (waves, packets) is decoration; it runs on our clock, so it does not prove bytes flow.
+fn channel(
+    link: Link,
+    progress: Option<Progress>,
+    outcome: Option<Outcome>,
+    tick: u64,
+) -> Vec<Span<'static>> {
+    let (w, t) = (BAR_WIDTH, tick as usize);
+    let have = progress.map_or(0, |(done, total)| bar(done, total, w));
+    let air = |i: usize| -> Span<'static> {
+        match (outcome, link) {
+            (Some(Outcome::Sent), _) => "━".fg(GOOD),
+            (Some(o), _) if i == w / 2 => "╳".fg(if o == Outcome::Canceled { WARN } else { BAD }),
+            (Some(_), _) => "·".dim(),
+            // Waves that die out before they reach anyone.
+            (None, Link::Connecting) if i < w / 2 && i % 6 == t % 6 => ")".fg(ACCENT),
+            (None, Link::Connecting) => " ".into(),
+            (None, Link::Waiting) => "·".dim(),
+            (None, Link::Sending) if i >= w - have => "━".fg(ACCENT),
+            (None, Link::Sending) if i % PACKET_GAP == t % PACKET_GAP => "•".fg(ACCENT).bold(),
+            (None, Link::Sending) => "·".dim(),
+        }
+    };
+    let (mine, theirs) = match (outcome, link) {
+        (Some(Outcome::Sent), _) => ("Y".fg(GOOD), "Y".fg(GOOD)),
+        (Some(_), _) => ("Y".dim(), "Y".dim()),
+        // The receiver's prompt is up: a question blinking at their end.
+        (None, Link::Waiting) if t / 5 % 2 == 1 => ("Y".fg(ACCENT).bold(), "?".fg(ACCENT).bold()),
+        (None, Link::Connecting) => ("Y".fg(ACCENT).bold(), "Y".dim()),
+        (None, _) => ("Y".fg(ACCENT).bold(), "Y".fg(ACCENT)),
+    };
+    std::iter::once(mine)
+        .chain((0..w).map(air))
+        .chain([theirs])
+        .collect()
+}
+
 fn draw_transfers(f: &mut Frame, app: &App, area: Rect) {
     let packs = app.pack.iter().map(pack_row);
+    let width = |name: &str| Span::from(name).width();
+    // Names padded to one width, so the antennas line up.
+    let names = app.transfers.iter().map(|t| width(&t.name)).max();
     let rows: Vec<ListItem> = packs
         .chain(app.transfers.iter().map(|t| {
-            let mut line = vec![
-                t.name.clone().bold(),
-                "  ".into(),
-                t.state.clone().fg(outcome_color(t)),
-            ];
+            let pad = names.unwrap_or(0) - width(&t.name) + 2;
+            let tick = (t.started.elapsed().as_millis() / TICK_MS) as u64;
+            let mut line = vec![t.name.clone().bold(), " ".repeat(pad).into()];
+            line.extend(channel(t.link, t.progress, t.outcome, tick));
+            line.extend(["  ".into(), t.state.clone().fg(outcome_color(t))]);
             if t.running() {
                 line.push(format!("  {}s", t.started.elapsed().as_secs()).dim());
             }
             if let Some((done, total)) = t.progress {
-                let filled = bar(done, total, BAR_WIDTH);
                 let pct = (done.saturating_mul(100) / total).min(100);
                 line.extend([
-                    "  ".into(),
-                    "━".repeat(filled).fg(ACCENT),
-                    "─".repeat(BAR_WIDTH - filled).dim(),
-                    format!(" {pct:>3}%").bold(),
+                    format!("  {pct:>3}%").bold(),
                     format!("  {} of {}", human(done), human(total)).dim(),
                 ]);
             }
@@ -592,6 +634,37 @@ mod tests {
     }
 
     #[test]
+    fn channel_draws_the_stage_and_piles_bytes_at_the_receiver() {
+        let frame = |link, progress, outcome, tick| -> String {
+            let spans = channel(link, progress, outcome, tick);
+            spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        let running = [Link::Connecting, Link::Waiting, Link::Sending];
+        let ended = [Outcome::Sent, Outcome::Canceled, Outcome::Failed];
+        // Every frame is as wide, so the rows of parallel transfers stay aligned.
+        for tick in 0..12 {
+            for link in running {
+                assert_eq!(frame(link, Some((3, 10)), None, tick).chars().count(), 22);
+            }
+            for o in ended {
+                let f = frame(Link::Sending, None, Some(o), tick);
+                assert_eq!(f.chars().count(), 22);
+            }
+        }
+        let sending = |tick| frame(Link::Sending, Some((3, 10)), None, tick);
+        assert_eq!(sending(0), "Y•···•···•···•·━━━━━━Y");
+        assert_eq!(sending(1), "Y·•···•···•···•━━━━━━Y");
+        let done = frame(Link::Sending, Some((10, 10)), None, 3);
+        assert_eq!(done, format!("Y{}Y", "━".repeat(20)));
+        let connecting = frame(Link::Connecting, None, None, 1);
+        assert_eq!(connecting, format!("Y )     ){}Y", " ".repeat(12)));
+        assert!(frame(Link::Waiting, None, None, 0).ends_with("·Y"));
+        assert!(frame(Link::Waiting, None, None, 5).ends_with("·?"));
+        let failed = frame(Link::Sending, None, Some(Outcome::Failed), 0);
+        assert_eq!(failed, "Y··········╳·········Y");
+    }
+
+    #[test]
     fn fills_the_bar_proportionally() {
         assert_eq!(bar(0, 10, 20), 0);
         assert_eq!(bar(3, 10, 20), 6);
@@ -710,8 +783,11 @@ exec sleep 30"#,
         let buf = render_buffer(&mut a, 100, 20);
         a.cancel();
         let screen = text(&buf);
-        assert!(screen.contains("Fake iPhone  sending"), "{screen}");
-        assert!(screen.contains("━━━━━━──────────────  30%  3.0 MB of 10.0 MB"));
+        assert!(screen.contains("Fake iPhone  Y"), "{screen}");
+        // 30% of 20 cells piled up at the receiver's antenna.
+        assert!(screen.contains("━━━━━━Y  sending"), "{screen}");
+        assert!(!screen.contains("━━━━━━━Y"), "{screen}");
+        assert!(screen.contains(" 30%  3.0 MB of 10.0 MB"));
         assert!(screen.contains("AirDrop code"));
         assert_eq!(fg_of(&buf, "sending"), ACCENT);
         assert_eq!(fg_of(&buf, "━"), ACCENT);

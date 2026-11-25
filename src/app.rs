@@ -43,9 +43,18 @@ pub enum View {
     Nearby,
 }
 
+/// The stage of a running transfer, as the animation draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Connecting,
+    Waiting,
+    Sending,
+}
+
 pub struct Transfer {
     pub name: String,
     pub state: String,
+    pub link: Link,
     pub progress: Option<Progress>,
     pub started: Instant,
     /// `None` while running.
@@ -294,11 +303,13 @@ impl App {
             } => {
                 if let Some(t) = self.transfers.get_mut(index) {
                     t.progress = progress.or(t.progress);
-                    t.state = match stage.as_str() {
-                        "connecting" => "connecting...".into(),
-                        "waiting_for_answer" => "waiting for them to accept...".into(),
-                        "started" | "progress" => "sending".into(),
-                        other => other.into(),
+                    (t.state, t.link) = match stage.as_str() {
+                        "connecting" => ("connecting...".into(), Link::Connecting),
+                        "waiting_for_answer" => {
+                            ("waiting for them to accept...".into(), Link::Waiting)
+                        }
+                        "started" | "progress" => ("sending".into(), Link::Sending),
+                        other => (other.into(), t.link),
                     };
                 }
             }
@@ -422,6 +433,7 @@ impl App {
                 Ok(child) => self.transfers.push(Transfer {
                     name,
                     state: "starting...".into(),
+                    link: Link::Connecting,
                     progress: None,
                     started: Instant::now(),
                     outcome: None,
