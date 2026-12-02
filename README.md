@@ -7,19 +7,18 @@ files, folders and URLs to one or several receivers, without the AirDrop sheet.
 
 With Homebrew:
 ```bash
-    brew install antoinedelagrave/tap/green
+brew install antoinedelagrave/tap/green
 ```
 Or from source, in a clone of this repository:
 ```bash
-    cargo install --locked --path .
+cargo install --locked --path .
 ```
-Then:
-```bash
-    green
-```
-One binary, nothing else. The first start asks Bluetooth access for your terminal app.
 
-## Use
+## Usage
+One binary, nothing else. The first start asks Bluetooth access for your terminal app.
+```bash
+green
+```
 
 Drop files on the terminal window, or pick them with `f`. Mark receivers with `space` and
 press `enter`.
