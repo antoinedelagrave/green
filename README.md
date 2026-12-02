@@ -1,4 +1,4 @@
-# Green
+# green
 
 A propagator for files. Terminal UI for AirDrop on macOS to see who is around, send
 files, folders and URLs to one or several receivers, without the AirDrop sheet.
@@ -15,13 +15,13 @@ cargo install --locked --path .
 ```
 
 ## Usage
-One binary, nothing else. The first start asks Bluetooth access for your terminal app.
+One binary, nothing else. The first start asks Bluetooth access for your terminal app. Open the terminal user interface using the CLI command:
 ```bash
 green
 ```
 
-Drop files on the terminal window, or pick them with `f`. Mark receivers with `space` and
-press `enter`.
+Here are listed available actions and commands within the TUI. For instance, drop files on the terminal window, or pick them with `f`. Mark receivers with `space` and
+press `enter` to send files and folders.
 
 | Key | Receivers | File browser (`f`) |
 | --- | --- | --- |
@@ -49,8 +49,8 @@ The same binary runs in three roles. `green --agent` watches the room continuous
 
 ## Development
 ```bash
-    cargo test  # unit, component and e2e tests
-    cargo clippy --all-targets -- -D warnings
+cargo test  # unit, component and e2e tests
+cargo clippy --all-targets -- -D warnings
 ```
 The tests never touch AirDrop: they run against a fake agent script (`GREEN_AGENT`). Real
 devices are checked by hand.
