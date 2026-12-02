@@ -15,7 +15,7 @@ cargo install --locked --path .
 ```
 
 ## Usage
-One binary, nothing else. The first start asks Bluetooth access for your terminal app.
+One binary, nothing else. The first start asks Bluetooth access for your terminal app. Open the terminal user interface using the CLI command:
 ```bash
 green
 ```
@@ -49,8 +49,8 @@ The same binary runs in three roles. `green --agent` watches the room continuous
 
 ## Development
 ```bash
-    cargo test  # unit, component and e2e tests
-    cargo clippy --all-targets -- -D warnings
+cargo test  # unit, component and e2e tests
+cargo clippy --all-targets -- -D warnings
 ```
 The tests never touch AirDrop: they run against a fake agent script (`GREEN_AGENT`). Real
 devices are checked by hand.
