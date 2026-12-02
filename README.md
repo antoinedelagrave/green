@@ -1,4 +1,4 @@
-# Green
+# green
 
 A propagator for files. Terminal UI for AirDrop on macOS to see who is around, send
 files, folders and URLs to one or several receivers, without the AirDrop sheet.
@@ -20,8 +20,8 @@ One binary, nothing else. The first start asks Bluetooth access for your termina
 green
 ```
 
-Drop files on the terminal window, or pick them with `f`. Mark receivers with `space` and
-press `enter`.
+Here are listed available actions and commands within the TUI. For instance, drop files on the terminal window, or pick them with `f`. Mark receivers with `space` and
+press `enter` to send files and folders.
 
 | Key | Receivers | File browser (`f`) |
 | --- | --- | --- |
