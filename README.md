@@ -6,7 +6,10 @@ files, folders and URLs to several receivers at once.
 Selected elements can be compressed automatically into one instance and sent
 with a custom name.
 
-![green finds the receivers nearby and sends two items to two of them](assets/demo.gif)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif">
+  <img alt="green finds the receivers nearby, picks two items in its file browser and sends them to three receivers" src="assets/demo-light.gif">
+</picture>
 
 ## Install
 

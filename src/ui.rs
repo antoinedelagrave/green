@@ -18,8 +18,8 @@ use crate::app::{App, Focus, Link, Pack, Prompt, Transfer, View};
 use crate::backend::Outcome;
 use crate::nearby::Device;
 
-/// Keys, labels, the active pane, progress.
-const ACCENT: Color = Color::Cyan;
+/// Labels, keys, progress: no hue, the terminal's own text color, set apart by bold.
+const ACCENT: Color = Color::Reset;
 /// Marked, picked, sent, open to everyone.
 const GOOD: Color = Color::Green;
 /// Contacts Only, declined, things to fix.
@@ -28,8 +28,6 @@ const WARN: Color = Color::Yellow;
 const BAD: Color = Color::Red;
 /// Folders, as `ls` shows them.
 const FOLDER: Color = Color::Blue;
-/// URLs in the item list.
-const LINK: Color = Color::Magenta;
 
 const HELP: &[(&str, &str)] = &[
     ("j/k", "move"),
@@ -123,10 +121,10 @@ fn draw_naming(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(line).block(pane(title, true)), float);
 }
 
-/// A bordered pane; the one that takes the keys has an accent border.
+/// A bordered pane; the one that takes the keys has a plain border, the others dim.
 fn pane<'a>(title: impl Into<String>, active: bool) -> Block<'a> {
     let border = if active {
-        Style::new().fg(ACCENT)
+        Style::new()
     } else {
         Style::new().dim()
     };
@@ -185,7 +183,7 @@ fn items_list(app: &App) -> List<'static> {
         .iter()
         .map(|i| {
             if !i.starts_with('/') {
-                let mut line = vec![Span::from(i.clone()).fg(LINK)];
+                let mut line = vec![Span::from(i.clone()).underlined()];
                 if zipping {
                     line.push("  (sent beside the zip)".dim());
                 }
@@ -840,7 +838,11 @@ mod tests {
         assert!(screen.contains("Items to send (2)"));
         assert!(screen.contains("space pick"));
         assert_eq!(fg_of(&buf, "raw/"), FOLDER);
-        assert_eq!(fg_of(&buf, "https://example.com"), LINK);
+        assert!(
+            cell_of(&buf, "https://example.com")
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
     }
 
     #[test]
