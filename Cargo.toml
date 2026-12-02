@@ -1,9 +1,9 @@
 [package]
 name = "green-tui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A propagator for files. Terminal UI for AirDrop on macOS"
+description = "Terminal User Interface (TUI) for AirDrop."
 license = "MIT"
 readme = "README.md"
 publish = false

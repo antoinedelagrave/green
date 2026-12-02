@@ -1,7 +1,12 @@
 # green
 
-A propagator for files. Terminal UI for AirDrop on macOS to see who is around, send
-files, folders and URLs to one or several receivers, without the AirDrop sheet.
+Propagate data efficiently with a Terminal User Interface (TUI) for AirDrop. See who is around, send
+files, folders and URLs to several receivers at once.
+
+Selected elements can be compressed automatically into one instance and sent
+with a custom name.
+
+![green finds the receivers nearby and sends two items to two of them](assets/demo.gif)
 
 ## Install
 

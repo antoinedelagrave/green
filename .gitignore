@@ -1,1 +1,6 @@
+# Gif related ignore
+assets/*.sh
+assets/*.tape
+
+# Rust
 /target
