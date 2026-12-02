@@ -214,6 +214,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "filedescriptor",
  "mio",
  "parking_lot",
  "rustix",
@@ -506,9 +507,11 @@ dependencies = [
 
 [[package]]
 name = "green-tui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core-foundation",
+ "crossterm",
+ "libc",
  "native-tls",
  "objc2",
  "objc2-core-bluetooth",

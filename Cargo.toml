@@ -1,6 +1,6 @@
 [package]
 name = "green-tui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Terminal User Interface (TUI) for AirDrop."
@@ -14,6 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 core-foundation = "0.10.1"
+# use-dev-tty: the default reader loops forever on a closed terminal (crossterm#793),
+# inside one poll, at 100% CPU; this one returns when its timeout is up.
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 native-tls = "0.2.18"
 objc2 = "0.6.4"
 objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = ["std", "CBCentralManager", "CBManager", "CBPeripheral", "CBPeer", "CBAdvertisementData", "CBCentralManagerConstants", "CBUUID"] }
@@ -27,6 +30,8 @@ signal-hook = "0.3.18"
 socket2 = "0.6.5"
 
 [dev-dependencies]
+# The e2e terminal reads and writes its pty fd directly, to close it like a window.
+libc = "0.2"
 portable-pty = "0.9"
 tempfile = "3"
 vt100 = "0.18"
