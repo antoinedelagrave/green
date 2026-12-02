@@ -26,7 +26,6 @@ pub const CODE_HINT: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt {
-    Add,
     Filter,
     /// The zip's name, asked when zipping is turned on.
     Zip,
@@ -40,6 +39,14 @@ pub enum View {
     Receivers,
     /// Apple devices heard over Bluetooth; nothing to send to.
     Nearby,
+}
+
+/// The pane of the Receivers view that takes `j`/`k`; `←`/`→` move between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Receivers,
+    Details,
+    Items,
 }
 
 /// The stage of a running transfer, as the animation draws it.
@@ -103,9 +110,14 @@ pub struct App {
     pub scan_error: Option<String>,
     /// Why discovery cannot save names, as the last snapshot said.
     store_error: Option<String>,
+    /// Why the Bluetooth scan sees nothing, as the last snapshot said.
+    pub ble_error: Option<String>,
     /// Receiver IDs; an ID that changes between scans drops its mark.
     pub marked: HashSet<String>,
     pub view: View,
+    pub focus: Focus,
+    /// Lines the details pane is scrolled down by.
+    pub details_scroll: u16,
     /// Strongest signal first.
     pub nearby: Vec<Device>,
     /// Index into `visible_nearby()`.
@@ -116,12 +128,12 @@ pub struct App {
     /// `X` was pressed once; the next `X` clears the payload.
     clear_armed: bool,
     pub filter: String,
-    pub add_buf: String,
     pub prompt: Option<Prompt>,
     pub browser: Option<Browser>,
     browse_dir: PathBuf,
     /// Absolute paths or URLs, in the order added.
     pub items: Vec<String>,
+    pub items_state: ListState,
     pub status: String,
     /// The status line reports a problem rather than a hint.
     pub status_warn: bool,
@@ -149,19 +161,22 @@ impl App {
             scan_note: String::new(),
             scan_error: None,
             store_error: None,
+            ble_error: None,
             marked: HashSet::new(),
             view: View::Receivers,
+            focus: Focus::Receivers,
+            details_scroll: 0,
             nearby: Vec::new(),
             nearby_state: ListState::default(),
             label_buf: String::new(),
             label_for: None,
             clear_armed: false,
             filter: String::new(),
-            add_buf: String::new(),
             prompt: None,
             browser: None,
             browse_dir,
             items: Vec::new(),
+            items_state: ListState::default(),
             status: START_HINT.into(),
             status_warn: false,
             transfers: Vec::new(),
@@ -226,6 +241,40 @@ impl App {
         }
     }
 
+    /// Receivers, Details and Items, left to right; no wrapping around.
+    fn move_focus(&mut self, right: bool) {
+        self.focus = match (self.focus, right) {
+            (Focus::Receivers, true) | (Focus::Items, false) => Focus::Details,
+            (Focus::Details, true) | (Focus::Items, true) => Focus::Items,
+            (Focus::Details, false) | (Focus::Receivers, false) => Focus::Receivers,
+        };
+        if self.focus == Focus::Items && self.items_state.selected().is_none() {
+            self.items_state.select_first();
+        }
+    }
+
+    /// `j`/`k` in the focused pane.
+    fn scroll(&mut self, down: bool) {
+        match (self.focus, down) {
+            (Focus::Receivers, _) => {
+                match down {
+                    true => self.peer_state.select_next(),
+                    false => self.peer_state.select_previous(),
+                }
+                self.details_scroll = 0;
+            }
+            (Focus::Details, true) => {
+                let last = self
+                    .selected()
+                    .map_or(0, |p| p.info.len().saturating_sub(1));
+                self.details_scroll = (self.details_scroll + 1).min(last as u16);
+            }
+            (Focus::Details, false) => self.details_scroll = self.details_scroll.saturating_sub(1),
+            (Focus::Items, true) => self.items_state.select_next(),
+            (Focus::Items, false) => self.items_state.select_previous(),
+        }
+    }
+
     pub fn visible(&self) -> Vec<&Peer> {
         self.peers
             .iter()
@@ -287,6 +336,7 @@ impl App {
                 let keep = self.selected_device_id();
                 self.nearby = nearby::devices(&scan);
                 self.reselect_nearby(keep);
+                self.ble_error = scan["ble_error"].as_str().map(str::to_owned);
                 self.scanned = true;
                 self.scan_error = None;
                 self.scan_note = match scan["likely_hiding"].as_u64() {
@@ -339,8 +389,10 @@ impl App {
                 };
                 pack.result = Some(result.clone());
                 let name = pack.name.clone();
+                // Taken by a cancel: nothing goes out, even if the zip was complete.
                 let Some(pending) = self.pending.take() else {
-                    return;
+                    self.warn("canceled while zipping; nothing was sent");
+                    return self.cleanup();
                 };
                 // Fail closed: without the whole zip, nobody gets anything.
                 match result {
@@ -357,8 +409,8 @@ impl App {
         }
     }
 
-    /// Sends the items to every marked receiver in parallel, or to the highlighted one if none
-    /// is marked. Each receiver answers its own prompt, so one slow person blocks no one else.
+    /// Sends the items to every marked receiver in parallel. Each receiver answers its own
+    /// prompt, so one slow person blocks no one else.
     /// With zipping on, the files and folders are zipped first and the sends start once the
     /// zip is complete.
     fn start_send(&mut self) {
@@ -369,21 +421,21 @@ impl App {
             return;
         }
         if self.items.is_empty() {
-            self.warn("nothing to send: press f or a, or drop files on the window");
+            self.warn("nothing to send: press f, or drop files on the window");
             return;
         }
-        let mut targets: Vec<(String, String)> = self
+        let targets: Vec<(String, String)> = self
             .peers
             .iter()
             .filter(|p| self.marked.contains(&p.id))
             .map(|p| (p.id.clone(), p.label.clone()))
             .collect();
+        // Only marked receivers: the highlight moves under you when the list changes.
         if targets.is_empty() {
-            targets.extend(self.selected().map(|p| (p.id.clone(), p.label.clone())));
-        }
-        if targets.is_empty() {
-            self.warn("no receiver selected");
-            return;
+            return self.warn(match self.marked.is_empty() {
+                true => "no receiver marked (space marks one)",
+                false => "the marked receivers are gone",
+            });
         }
         let paths = self.paths();
         let (Some(name), false) = (self.zip_name.clone(), paths.is_empty()) else {
@@ -454,12 +506,13 @@ impl App {
         }
         if let Some(p) = self.pack.as_ref().filter(|p| p.running()) {
             p.job.cancel();
+            // The zip may already be done, its news on the way: it must not start the sends.
+            self.pending = None;
         }
     }
 
     fn buf(&mut self, p: Prompt) -> &mut String {
         match p {
-            Prompt::Add => &mut self.add_buf,
             Prompt::Filter => &mut self.filter,
             Prompt::Zip => &mut self.zip_buf,
             Prompt::Label => &mut self.label_buf,
@@ -487,7 +540,7 @@ impl App {
             self.transfers.clear();
             self.pack = None;
         }
-        self.note("payload cleared: pick new files with f or a, or drop them here");
+        self.note("payload cleared: pick new files with f, or drop them here");
     }
 
     /// `n` on a receiver that withholds its name: ask for one to remember.
@@ -498,9 +551,13 @@ impl App {
         if p.own_name {
             return self.warn(format!("{} reports its own name", p.label));
         }
-        let current = p.label.strip_suffix(" (remembered)").map(str::to_owned);
+        let current = if p.remembered {
+            p.label.clone()
+        } else {
+            String::new()
+        };
         self.label_for = Some(p.id.clone());
-        self.label_buf = current.unwrap_or_default();
+        self.label_buf = current;
         self.prompt = Some(Prompt::Label);
     }
 
@@ -518,7 +575,7 @@ impl App {
         match self.backend.name(&id, &name) {
             Ok(()) => {
                 if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
-                    p.label = format!("{name} (remembered)");
+                    (p.label, p.remembered) = (name.clone(), true);
                 }
                 self.note(format!("{name} is remembered for this receiver"));
             }
@@ -551,6 +608,7 @@ impl App {
                         "Bluetooth sightings cannot be sent to or named; tab back to Receivers",
                     );
                 }
+                KeyCode::Left | KeyCode::Right => return,
                 _ => {}
             }
         }
@@ -563,17 +621,17 @@ impl App {
             }
             KeyCode::Char('n') => self.start_label(),
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Down | KeyCode::Char('j') => self.peer_state.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => self.peer_state.select_previous(),
+            KeyCode::Left | KeyCode::Right => self.move_focus(k.code == KeyCode::Right),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll(true),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll(false),
             KeyCode::Char(' ') => {
-                if let Some(id) = self.selected_id() {
-                    if !self.marked.remove(&id) {
-                        self.marked.insert(id);
-                    }
+                if let Some(id) = self.selected_id()
+                    && !self.marked.remove(&id)
+                {
+                    self.marked.insert(id);
                 }
             }
             KeyCode::Char('/') => self.prompt = Some(Prompt::Filter),
-            KeyCode::Char('a') => self.prompt = Some(Prompt::Add),
             KeyCode::Char('f') => self.browser = Some(Browser::open(self.browse_dir.clone())),
             KeyCode::Char('x') => {
                 self.items.pop();
@@ -606,11 +664,6 @@ impl App {
                 self.buf(p).pop();
             }
             KeyCode::Enter => match p {
-                Prompt::Add => {
-                    self.prompt = None;
-                    let text = std::mem::take(&mut self.add_buf);
-                    self.add_items(split_words(&text));
-                }
                 Prompt::Filter => self.prompt = None,
                 // A bad name keeps the prompt open, with the reason in the status line.
                 Prompt::Zip => match archive::check_name(&self.zip_buf) {
@@ -686,10 +739,13 @@ impl App {
 }
 
 /// Quitting, a panic unwinding through `main`, or a test ending mid-batch: stop the child
-/// processes and delete the zip either way.
+/// processes, wait out their grace (no thread outlives this to kill a stuck one), and delete
+/// the zip either way.
 impl Drop for App {
     fn drop(&mut self) {
         self.cancel();
+        self.backend
+            .wait_all(self.transfers.iter().map(|t| &t.child));
         if let Some(pack) = self.pack.as_mut() {
             pack.job.wait();
         }
@@ -702,17 +758,18 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::mpsc::{self, Receiver};
+    use std::time::Duration;
 
     use serde_json::json;
 
     use super::*;
     use crate::testutil::{fake_backend, recv, written};
 
-    /// Records each send's arguments to `args` and reports success.
     /// A send that waits until told to stop, as the real one does.
     const SEND_UNTIL_STOPPED: &str = r#"echo '{"event":"connecting"}' >&2
 read _
 echo '{"outcome":"stopped","stage":"connecting","items":[]}'"#;
+    /// Records each send's arguments to `args` and reports success.
     const SEND_OK: &str = r#"echo "$@" >> "$(dirname "$0")/args"
 echo '{"event":"connecting"}' >&2
 echo '{"outcome":"finished","items":["a"]}'"#;
@@ -729,7 +786,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     fn scan(peers: &[(&str, &str)]) -> Msg {
         let peers: Vec<_> = peers
             .iter()
-            .map(|(id, name)| json!({"id": id, "name": name, "mode": "everyone", "raw": {"discover": {}}}))
+            .map(|(id, name)| json!({"id": id, "name": name, "mode": "everyone", "replied": true}))
             .collect();
         Msg::Scan(Ok(json!({"peers": peers})))
     }
@@ -824,24 +881,51 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     }
 
     #[test]
-    fn add_prompt_resolves_and_reports() {
+    fn pasted_paths_and_urls_resolve_and_bad_words_are_reported() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app(tmp.path(), "");
         let file = tmp.path().join("a b.txt");
         fs::write(&file, "x").unwrap();
-        press(&mut app, KeyCode::Char('a'));
-        type_str(
-            &mut app,
-            &format!("'{}' https://example.com nope", file.display()),
-        );
-        press(&mut app, KeyCode::Enter);
+        app.paste(&format!("'{}' https://example.com nope", file.display()));
         let canon = fs::canonicalize(&file).unwrap().display().to_string();
         assert_eq!(app.items, [canon, "https://example.com".into()]);
         assert_eq!(
             (app.status.as_str(), app.status_warn),
             ("nope: no such file", true)
         );
-        assert!(app.prompt.is_none() && app.add_buf.is_empty());
+    }
+
+    #[test]
+    fn arrows_move_focus_and_j_k_follow_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = app(tmp.path(), "");
+        app.on_msg(scan(&[("a", "Alice"), ("b", "Bob")]));
+        let files = (0..3).map(|i| {
+            let f = tmp.path().join(format!("f{i}"));
+            fs::write(&f, "x").unwrap();
+            f.display().to_string()
+        });
+        app.add_items(files.collect::<Vec<_>>());
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.focus, Focus::Receivers, "no wrapping around");
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!((app.focus, app.details_scroll), (Focus::Details, 1));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(
+            (app.focus, app.items_state.selected()),
+            (Focus::Items, Some(1))
+        );
+        assert_eq!(selected_name(&app), Some("Alice"), "the receiver stays put");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            (app.focus, selected_name(&app), app.details_scroll),
+            (Focus::Receivers, Some("Bob"), 0)
+        );
     }
 
     #[test]
@@ -877,7 +961,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let (mut app, _rx) = app(tmp.path(), "");
 
         press(&mut app, KeyCode::Char('f'));
-        // .., docs/, fake-airdrop
+        // .., docs/, fake-backend
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('j'));
@@ -916,18 +1000,27 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         app.add_items(["https://example.com".to_owned()]);
         app.on_msg(scan(&[]));
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.status, "no receiver selected");
+        assert_eq!(app.status, "no receiver marked (space marks one)");
         assert!(app.transfers.is_empty());
         assert!(!tmp.path().join("args").exists());
     }
 
     #[test]
-    fn send_goes_to_the_highlighted_receiver_when_none_is_marked() {
+    fn send_goes_only_to_marked_receivers() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_OK);
         app.on_msg(scan(&[("a", "Alice"), ("b", "Bob")]));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status, "no receiver marked (space marks one)");
+        press(&mut app, KeyCode::Char(' '));
+        // Bob leaves and the cursor falls on Alice: she was never marked.
+        app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status, "the marked receivers are gone");
+        assert!(app.transfers.is_empty());
+        app.on_msg(scan(&[("a", "Alice"), ("b", "Bob")]));
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.status.as_str(), app.status_warn), (CODE_HINT, false));
         finish(&mut app, &rx, 1);
@@ -970,6 +1063,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_UNTIL_STOPPED);
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
         app.on_msg(recv(&rx));
@@ -987,12 +1081,13 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     fn missing_backend_is_reported_not_fatal() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel();
-        let mut app = App::new(Backend::new("/nonexistent/airdrop"), tx, tmp.path().into());
+        let mut app = App::new(Backend::new("/nonexistent/green"), tx, tmp.path().into());
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
         assert!(app.transfers.is_empty());
-        assert!(app.status.contains("cannot run /nonexistent/airdrop"));
+        assert!(app.status.contains("cannot run /nonexistent/green"));
     }
 
     #[test]
@@ -1111,6 +1206,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let (mut app, rx) = app(tmp.path(), SEND_OK);
         let docs = docs(tmp.path());
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items([docs.clone()]);
         press(&mut app, KeyCode::Enter);
         assert!(app.pack.is_none());
@@ -1129,6 +1225,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let docs = docs(tmp.path());
         let note = file(&tmp.path().join("elsewhere"), "note.txt", "hi");
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items([docs.clone(), "https://example.com".into(), note]);
         zip_as(&mut app, "Trip.zip");
         press(&mut app, KeyCode::Enter);
@@ -1171,6 +1268,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_OK);
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items(["https://example.com".to_owned()]);
         zip_as(&mut app, "Trip");
         press(&mut app, KeyCode::Enter);
@@ -1188,6 +1286,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app(tmp.path(), SEND_OK);
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items([
             file(&tmp.path().join("x"), "notes.txt", "1"),
             file(&tmp.path().join("y"), "notes.txt", "2"),
@@ -1208,6 +1307,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
             "echo 'No space left on device' >&2; exit 1",
         ));
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items([docs(tmp.path())]);
         zip_as(&mut app, "Trip");
         press(&mut app, KeyCode::Enter);
@@ -1229,6 +1329,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let (mut app, rx) = app(tmp.path(), SEND_OK);
         app.set_tools(slow_tools(tmp.path(), "exec sleep 30"));
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items([docs(tmp.path())]);
         zip_as(&mut app, "Trip");
         press(&mut app, KeyCode::Enter);
@@ -1242,11 +1343,58 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     }
 
     #[test]
+    fn a_cancel_as_the_zip_completes_still_sends_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, rx) = app(tmp.path(), SEND_OK);
+        app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
+        app.add_items([docs(tmp.path())]);
+        zip_as(&mut app, "Trip");
+        press(&mut app, KeyCode::Enter);
+        // The zip is done and on its way to the UI, but c comes first.
+        let packed = recv(&rx);
+        assert!(
+            matches!(packed, Msg::Packed { result: Ok(_) }),
+            "{packed:?}"
+        );
+        press(&mut app, KeyCode::Char('c'));
+        app.on_msg(packed);
+        assert_eq!(app.status, "canceled while zipping; nothing was sent");
+        assert!(app.transfers.is_empty() && !app.busy() && app.scratch.is_none());
+        assert!(!tmp.path().join("args").exists());
+    }
+
+    #[test]
+    fn quitting_leaves_no_send_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Deaf to its stdin closing, as a send stuck in private code would be.
+        let bin = fake_backend(
+            tmp.path(),
+            r#"echo $$ > "$(dirname "$0")/pid"; exec sleep 30"#,
+        );
+        let (tx, _rx) = mpsc::channel();
+        let backend = Backend::new(bin).with_grace(Duration::from_millis(200));
+        let mut app = App::new(backend, tx, fs::canonicalize(tmp.path()).unwrap());
+        app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
+        app.add_items(["https://example.com".to_owned()]);
+        press(&mut app, KeyCode::Enter);
+        let pid = written(&tmp.path().join("pid"));
+        drop(app);
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "send {} outlived the TUI", pid.trim());
+    }
+
+    #[test]
     fn dropping_the_app_deletes_the_zip() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app(tmp.path(), SEND_OK);
         app.set_tools(slow_tools(tmp.path(), "exec sleep 30"));
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items([docs(tmp.path())]);
         zip_as(&mut app, "Trip");
         press(&mut app, KeyCode::Enter);
@@ -1261,6 +1409,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_OK);
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
         finish(&mut app, &rx, 1);
@@ -1294,6 +1443,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_UNTIL_STOPPED);
         app.on_msg(scan(&[("a", "Alice")]));
+        press(&mut app, KeyCode::Char(' '));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('X'));
@@ -1323,8 +1473,8 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     /// Like `scan`, with one Contacts Only receiver `h` that keeps its name to itself.
     fn scan_hidden() -> Msg {
         Msg::Scan(Ok(json!({"peers": [
-            {"id": "a", "name": "Alice", "mode": "everyone", "raw": {"discover": {}}},
-            {"id": "h", "mode": "contacts_only", "raw": {"discover": {}}}
+            {"id": "a", "name": "Alice", "mode": "everyone", "replied": true},
+            {"id": "h", "mode": "contacts_only", "replied": true}
         ]})))
     }
 
@@ -1351,7 +1501,8 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         type_str(&mut app, "Mum's iPhone");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.prompt, None);
-        assert_eq!(selected_name(&app), Some("Mum's iPhone (remembered)"));
+        assert_eq!(selected_name(&app), Some("Mum's iPhone"));
+        assert!(app.selected().unwrap().remembered);
         let cmd = written(&tmp.path().join("commands"));
         assert_eq!(cmd.trim(), r#"{"label":{"id":"h","name":"Mum's iPhone"}}"#);
 
@@ -1424,7 +1575,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app(tmp.path(), SEND_OK);
         app.on_msg(Msg::Scan(Ok(json!({
-            "peers": [{"id": "a", "name": "Alice", "raw": {"discover": {}}}],
+            "peers": [{"id": "a", "name": "Alice", "replied": true}],
             "ble": [
                 {"id": "far", "kind": "AirPods", "rssi": -80},
                 {"id": "near", "kind": "iPhone", "rssi": -45, "airdrop": true}

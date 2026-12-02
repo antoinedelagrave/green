@@ -1,9 +1,9 @@
-//! One transfer: `airdrop-tui --send ID ITEM...`, a child process of the TUI per receiver.
+//! One transfer: `green --send ID ITEM...`, a child process of the TUI per receiver.
 //!
 //! It opens an `SFOperation` for receiver `ID` (a Bonjour instance name from discovery) with
 //! the items, then runs the main run loop, where sharingd's events arrive. Each event goes to
 //! stderr as one JSON line `{"event", "code", "data"}`; the end goes to stdout as one report
-//! `{"outcome", "stage", "items", "receiver_name", "error"}`. `outcome` is `finished`,
+//! `{"outcome", "stage", "items", "error"}`. `outcome` is `finished`,
 //! `canceled` (by the receiver or sharingd), `stopped` (by us), `failed` or `timed_out`.
 //!
 //! Stopping: the TUI closes this process's stdin. The sender then cancels the operation, so
@@ -55,14 +55,7 @@ impl Item {
         if let Ok(path) = std::fs::canonicalize(s) {
             return Ok(Item::Path(path));
         }
-        let has_scheme = s.split_once(':').is_some_and(|(scheme, rest)| {
-            !rest.is_empty()
-                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-        });
-        match has_scheme {
+        match crate::input::is_url(s) {
             true => Ok(Item::Url(s.to_owned())),
             false => Err(format!("{s:?} is neither an existing file nor a URL")),
         }
@@ -95,7 +88,6 @@ impl Item {
 struct Progress {
     /// The last non-final event: how far it got.
     stage: Option<&'static str>,
-    receiver_name: Option<String>,
     /// We asked to stop, or ran out of time.
     stopped: bool,
     timed_out: bool,
@@ -107,9 +99,6 @@ struct Progress {
 impl Progress {
     /// Takes in one event; true once the transfer is over.
     fn event(&mut self, code: isize, data: &Value) -> bool {
-        if let Some(name) = data.get("ReceiverComputerName").and_then(Value::as_str) {
-            self.receiver_name = Some(name.to_owned());
-        }
         self.outcome = match code {
             event::FINISHED => Some("finished"),
             // sharingd confirms our own cancel with the same event a decline gets.
@@ -138,7 +127,6 @@ impl Progress {
             "outcome": outcome,
             "stage": self.stage,
             "items": items,
-            "receiver_name": self.receiver_name,
             "error": self.error,
         })
     }
@@ -161,7 +149,7 @@ extern "C" fn on_event(
     EVENTS.with_borrow_mut(|q| q.push((code, data)));
 }
 
-/// `airdrop-tui --send ID ITEM...`: sends, prints the report, exits.
+/// `green --send ID ITEM...`: sends, prints the report, exits.
 pub fn run(args: &[String]) -> ! {
     let (code, report) = match send(args) {
         Ok(report) => (0, report),
@@ -178,7 +166,7 @@ pub fn run(args: &[String]) -> ! {
 
 fn send(args: &[String]) -> Result<Value, String> {
     let [id, items @ ..] = args else {
-        return Err("usage: airdrop-tui --send ID ITEM...".into());
+        return Err("usage: green --send ID ITEM...".into());
     };
     if id.is_empty() || id.contains('.') || id.starts_with('-') {
         return Err(format!("{id:?} is not a receiver ID"));
@@ -263,8 +251,7 @@ mod tests {
         let r = p.report(&["/a".into()]);
         assert_eq!(
             r,
-            json!({"outcome": "finished", "stage": "progress", "items": ["/a"],
-                   "receiver_name": "iPad Pro", "error": null})
+            json!({"outcome": "finished", "stage": "progress", "items": ["/a"], "error": null})
         );
     }
 

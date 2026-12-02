@@ -4,8 +4,8 @@
 //! folders are first gathered in a staging folder named after the zip, with `cp -c`: on the
 //! same APFS volume that makes clones (instant, no extra space), from another volume real
 //! copies. `ditto -c -k --keepParent` then zips that folder, so the receiver unzips one
-//! folder `Name/` holding the items. Resource forks and extended attributes go in
-//! `__MACOSX`, as with Finder.
+//! folder `Name/` holding the items. `--sequesterRsrc` puts resource forks and extended
+//! attributes in `__MACOSX`, as Finder does.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ impl Default for Tools {
 pub fn scratch_dir() -> io::Result<PathBuf> {
     static BATCH: AtomicUsize = AtomicUsize::new(0);
     let n = BATCH.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!("airdrop-tui-{}-{n}", process::id()));
+    let dir = env::temp_dir().join(format!("green-{}-{n}", process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }

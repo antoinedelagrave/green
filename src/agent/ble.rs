@@ -3,7 +3,7 @@
 //! Listens only: Apple devices advertise unprompted, so this sees devices with Bluetooth on
 //! whether or not AirDrop or AWDL is. Message formats follow furiousMAC's Continuity reverse
 //! engineering (github.com/furiousMAC/continuity), done on iOS 13, so labels may be off on newer
-//! systems; every message is also kept as raw bytes.
+//! systems.
 //!
 //! The scan never stops. Each device keeps the signal samples of the last `WINDOW`; a
 //! snapshot reports their median, which shrugs off the single deep fades that multipath and
@@ -22,9 +22,8 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
 use objc2_core_bluetooth::{
-    CBAdvertisementDataLocalNameKey, CBAdvertisementDataManufacturerDataKey, CBCentralManager,
-    CBCentralManagerDelegate, CBCentralManagerScanOptionAllowDuplicatesKey, CBManagerState,
-    CBPeripheral,
+    CBAdvertisementDataManufacturerDataKey, CBCentralManager, CBCentralManagerDelegate,
+    CBCentralManagerScanOptionAllowDuplicatesKey, CBManagerState, CBPeripheral,
 };
 use objc2_foundation::{NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 use serde::Serialize;
@@ -33,6 +32,9 @@ use serde::Serialize;
 const APPLE: [u8; 2] = [0x4c, 0x00];
 /// How far back samples count. Longer is steadier and slower to follow someone walking.
 pub const WINDOW: Duration = Duration::from_secs(5);
+/// Devices tracked at once; a full classroom is about 100. Past this, someone is rotating
+/// fake addresses (Continuity spam): newcomers wait until stale devices are forgotten.
+const MAX_DEVICES: usize = 256;
 
 /// An Apple device heard advertising.
 #[derive(Debug, Clone, Serialize)]
@@ -40,12 +42,8 @@ pub struct BleDevice {
     /// CoreBluetooth's identifier for the advertiser. Only meaningful on this Mac, and it
     /// changes when the device rotates its random Bluetooth address (about every 15 minutes).
     pub id: String,
-    /// Advertised local name. Apple devices rarely send one.
-    pub name: Option<String>,
     /// Median signal over the last `WINDOW`, in dBm. Closer to 0 is nearer.
     pub rssi: i32,
-    /// How many samples the median is over.
-    pub samples: usize,
     /// Best guess at what the device is, from the message types it sends.
     pub kind: Option<&'static str>,
     /// The Nearby Info "AirDrop receiving" bit: set unless AirDrop is Receiving Off. `None`
@@ -72,13 +70,8 @@ pub struct Message {
     /// "driving").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unverified: Vec<String>,
-    pub hex: String,
     #[serde(skip)]
     pub payload: Vec<u8>,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn type_name(kind: u8) -> Option<&'static str> {
@@ -192,7 +185,6 @@ impl Message {
             name: type_name(kind),
             details,
             unverified,
-            hex: hex(payload),
             payload: payload.to_vec(),
         }
     }
@@ -250,7 +242,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements, and Scanner does not implement Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AirdropTuiBleScanner"]
+    #[name = "GreenBleScanner"]
     #[ivars = Ivars]
     struct Scanner;
 
@@ -290,34 +282,8 @@ define_class!(
                 return;
             };
             let id = unsafe { peripheral.identifier() }.UUIDString().to_string();
-            let name = get(unsafe { CBAdvertisementDataLocalNameKey })
-                .and_then(|n| n.downcast::<NSString>().ok())
-                .map(|n| n.to_string());
-            // 127 means CoreBluetooth could not read the signal strength.
-            let rssi = rssi.intValue();
-            let now = Instant::now();
             let mut devices = self.ivars().devices.borrow_mut();
-            let device = devices
-                .entry(id.clone())
-                .or_insert_with(|| BleDevice::new(id));
-            if name.is_some() {
-                device.name = name;
-            }
-            device.heard = Some(now);
-            if rssi != 127 {
-                device.history.push((now, rssi));
-            }
-            for m in messages {
-                match device.messages.iter_mut().find(|old| old.kind == m.kind) {
-                    Some(old) => *old = m,
-                    None => device.messages.push(m),
-                }
-            }
-            device.messages.sort_by_key(|m| m.kind);
-            device.kind = kind_of(&device.messages);
-            device.airdrop = nearby_info(&device.messages)
-                .and_then(<[u8]>::first)
-                .map(|status| status & 0x40 != 0);
+            heard(&mut devices, id, rssi.intValue(), messages, Instant::now());
         }
     }
 );
@@ -374,9 +340,7 @@ impl BleDevice {
     pub(super) fn new(id: String) -> Self {
         BleDevice {
             id,
-            name: None,
             rssi: -127,
-            samples: 0,
             kind: None,
             airdrop: None,
             messages: Vec::new(),
@@ -384,6 +348,38 @@ impl BleDevice {
             heard: None,
         }
     }
+}
+
+/// Takes in one advertisement from `id`, unless it is a newcomer and the room is full.
+fn heard(
+    devices: &mut BTreeMap<String, BleDevice>,
+    id: String,
+    rssi: i32,
+    messages: Vec<Message>,
+    now: Instant,
+) {
+    if devices.len() >= MAX_DEVICES && !devices.contains_key(&id) {
+        return;
+    }
+    let device = devices
+        .entry(id.clone())
+        .or_insert_with(|| BleDevice::new(id));
+    device.heard = Some(now);
+    // 127 means CoreBluetooth could not read the signal strength.
+    if rssi != 127 {
+        device.history.push((now, rssi));
+    }
+    for m in messages {
+        match device.messages.iter_mut().find(|old| old.kind == m.kind) {
+            Some(old) => *old = m,
+            None => device.messages.push(m),
+        }
+    }
+    device.messages.sort_by_key(|m| m.kind);
+    device.kind = kind_of(&device.messages);
+    device.airdrop = nearby_info(&device.messages)
+        .and_then(<[u8]>::first)
+        .map(|status| status & 0x40 != 0);
 }
 
 /// Middle sample; the upper one of the two middles for an even count.
@@ -398,7 +394,6 @@ fn settle(devices: &mut BTreeMap<String, BleDevice>, now: Instant) -> Vec<BleDev
     devices.retain(|_, d| d.heard.as_ref().is_some_and(recent));
     for d in devices.values_mut() {
         d.history.retain(|(t, _)| recent(t));
-        d.samples = d.history.len();
         // A device heard only without a readable signal keeps the floor value.
         d.rssi = median(d.history.iter().map(|(_, r)| *r).collect()).unwrap_or(-127);
     }
@@ -422,6 +417,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_spammer_rotating_addresses_cannot_grow_the_room() {
+        let (mut devices, now) = (BTreeMap::new(), Instant::now());
+        for i in 0..MAX_DEVICES + 50 {
+            heard(&mut devices, format!("fake{i}"), -40, Vec::new(), now);
+        }
+        assert_eq!(devices.len(), MAX_DEVICES);
+        // Devices already tracked are still heard.
+        heard(&mut devices, "fake0".into(), -50, Vec::new(), now);
+        assert_eq!(devices["fake0"].history.len(), 2);
+    }
+
+    #[test]
     fn settles_to_the_median_of_recent_samples() {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
@@ -441,7 +448,7 @@ mod tests {
         let out = settle(&mut devices, at(10));
         let got: Vec<_> = out
             .iter()
-            .map(|d| (d.id.as_str(), d.rssi, d.samples))
+            .map(|d| (d.id.as_str(), d.rssi, d.history.len()))
             .collect();
         assert_eq!(got, [("near", -52, 3), ("quiet", -127, 0)]);
         assert_eq!(
@@ -482,9 +489,9 @@ mod tests {
         assert_eq!(m[0].name, Some("nearby info"));
         assert_eq!(m[0].details, ["AirDrop receiving on"]);
         assert_eq!(m[0].unverified, ["active", "Wi-Fi on"]);
-        assert_eq!(m[0].hex, "4b1c839096");
+        assert_eq!(m[0].payload, [0x4b, 0x1c, 0x83, 0x90, 0x96]);
         assert_eq!(m[1].name, Some("Handoff"));
-        assert_eq!(m[1].hex, "005a48");
+        assert_eq!(m[1].payload, [0x00, 0x5a, 0x48]);
     }
 
     #[test]
@@ -510,7 +517,7 @@ mod tests {
     fn airpods_other_layout() {
         let m = Message::decode(0x07, &[0x08, 0x09, 0x27, 0xdf, 0xbc, 0x27, 0x62]);
         assert!(m.details.is_empty());
-        assert_eq!(m.hex, "080927dfbc2762");
+        assert_eq!(m.payload, [0x08, 0x09, 0x27, 0xdf, 0xbc, 0x27, 0x62]);
     }
 
     #[test]
@@ -528,7 +535,7 @@ mod tests {
     #[test]
     fn truncated() {
         let m = parse(&[0x4c, 0x00, 0x10, 0x05, 0x1b]).unwrap();
-        assert_eq!(m[0].hex, "1b");
+        assert_eq!(m[0].payload, [0x1b]);
         assert_eq!(m[0].details, ["AirDrop receiving off"]);
         assert_eq!(m[0].unverified, ["active", "primary iCloud device"]);
     }

@@ -1,9 +1,9 @@
-//! Turning what the user types, pastes or drops into items the backend accepts.
+//! Turning what the user passes, pastes or drops into items the sender accepts.
 
 use std::{env, fs};
 
 /// An absolute path to an existing file or folder (symlinks resolved, `~/` expanded), or a
-/// URL with a scheme. The backend applies the same rule; checking here reports it at once.
+/// URL with a scheme. The sender applies the same rule; checking here reports it at once.
 pub fn resolve(word: &str) -> Result<String, String> {
     let expanded = match word.strip_prefix("~/") {
         Some(rest) => format!("{}/{rest}", env::var("HOME").unwrap_or_default()),
@@ -19,7 +19,7 @@ pub fn resolve(word: &str) -> Result<String, String> {
     }
 }
 
-fn is_url(word: &str) -> bool {
+pub fn is_url(word: &str) -> bool {
     word.split_once(':').is_some_and(|(scheme, rest)| {
         !rest.is_empty()
             && scheme.starts_with(|c: char| c.is_ascii_alphabetic())

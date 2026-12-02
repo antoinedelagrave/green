@@ -1,6 +1,6 @@
-//! The agent: `airdrop-tui --agent`, a child process of the TUI that watches the room for as
-//! long as the TUI runs, and prints a snapshot of it, one JSON line in the shape of
-//! `airdrop list --json --debug`, whenever it changes.
+//! The agent: `green --agent`, a child process of the TUI that watches the room for as
+//! long as the TUI runs, and prints a snapshot of it (`Room::snapshot`) as one JSON line
+//! whenever it changes.
 //!
 //! Why a process: the private framework and CoreBluetooth deliver callbacks on the main run
 //! loop, which the TUI's event loop also needs, and a crash in private API code stays out of
@@ -14,7 +14,7 @@
 //! Lifecycle: stdin closing means the TUI is gone, and so does a failed write to stdout;
 //! either ends the agent.
 //!
-//! Sending lives here too, as `send`: `airdrop-tui --send`, a process per transfer, built on
+//! Sending lives here too, as `send`: `green --send`, a process per transfer, built on
 //! the same private framework bindings (`sharing`).
 
 mod ble;
@@ -60,9 +60,10 @@ thread_local! {
 }
 
 pub fn run() -> ! {
+    raise_file_limit();
     {
         let mut r = room::room();
-        *r = room::Room::new(known::Store::path().ok());
+        *r = room::Room::new(known::Store::path());
         r.set_local(dnssd::local_addresses());
     }
     sharing::wake_airdrop().unwrap_or_else(|e| fail(&e));
@@ -103,14 +104,45 @@ fn emit(doc: &Value) {
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{doc}").and_then(|()| out.flush()).is_err() {
         // Nobody reads us any more.
-        std::process::exit(0);
+        exit(0);
     }
 }
 
 /// Reports an error the agent cannot recover from, and exits.
 fn fail(e: &str) -> ! {
     emit(&json!({ "error": e }));
-    std::process::exit(1);
+    exit(1);
+}
+
+/// Exits once no other thread is inside the room, where known.json is saved, so the exit
+/// never leaves a half-written temporary file there. Never call it holding the room.
+fn exit(code: i32) -> ! {
+    let _room = room::room();
+    std::process::exit(code)
+}
+
+/// Bonjour holds a socket per lookup, two per receiver. Under macOS's default limit of 256
+/// open files, about 120 fake receivers would leave none for real ones, which then never
+/// show; raised, `room::MAX_PEERS` caps the list first, with the fakes in sight.
+fn raise_file_limit() {
+    const RLIMIT_NOFILE: i32 = 8;
+    // `OPEN_MAX`: macOS refuses a higher soft limit, `RLIM_INFINITY` included.
+    const OPEN_MAX: u64 = 10240;
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    unsafe extern "C" {
+        fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
+        fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
+    }
+    let mut l = Rlimit { cur: 0, max: 0 };
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut l) } == 0 {
+        l.cur = l.cur.max(l.max.min(OPEN_MAX));
+        // Best effort: the old limit only matters under a flood.
+        unsafe { setrlimit(RLIMIT_NOFILE, &l) };
+    }
 }
 
 /// Frees a probe's place when its thread ends, however it ends.
@@ -156,7 +188,7 @@ fn read_commands() {
             room::room().label(&id, &name);
         }
     }
-    std::process::exit(0);
+    exit(0);
 }
 
 /// A label command's receiver ID and name; `None` for anything else.

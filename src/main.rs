@@ -1,15 +1,15 @@
-//! airdrop-tui: a terminal UI for AirDrop on macOS.
+//! green: a terminal UI for AirDrop on macOS.
 //!
 //! The private AirDrop work runs in child processes of this same binary: discovery as
-//! `airdrop-tui --agent`, which streams snapshots of the room, and each transfer as
-//! `airdrop-tui --send` (see `agent`, `backend`). The main thread owns the `App` and loops
+//! `green --agent`, which streams snapshots of the room, and each transfer as
+//! `green --send` (see `agent`, `backend`). The main thread owns the `App` and loops
 //! draw, input, drain; the agent's reader and one reader per transfer run on their own
 //! threads and report through a channel.
 //!
 //! - `agent`: discovery (Bonjour, `/Discover`, Bluetooth) behind `--agent`, sending behind
 //!   `--send`
 //! - `backend`: the process contracts with them
-//! - `archive`: zipping folders before they are sent
+//! - `archive`: zipping the payload (`z`) before it is sent
 //! - `peer`: receivers from a scan, their details and the filter match
 //! - `nearby`: Apple devices heard over Bluetooth, and what they broadcast
 //! - `browser`: the file picker
@@ -29,15 +29,19 @@ mod peer;
 mod testutil;
 mod ui;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
-use std::{env, fs, io, panic};
+use std::{env, fs, io, mem, panic};
 
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
+use signal_hook::consts::signal::{SIGHUP, SIGTERM};
 
 use app::App;
 use backend::{Backend, Msg};
@@ -45,12 +49,43 @@ use backend::{Backend, Msg};
 /// Input wait per frame: bounds key latency and how often transfer timers redraw.
 const FRAME: Duration = Duration::from_millis(100);
 
+const HELP: &str = "\
+A propagator for files. Terminal UI for AirDrop on macOS to see who is around, send
+files, folders and URLs to one or several receivers, without the AirDrop sheet.
+
+Usage: green [FILE|URL]...
+
+Opens the interface, with the given files, folders and URLs queued to send.
+The keys are listed at the bottom of the screen.
+
+Options:
+  -h, --help     Print this help
+  -V, --version  Print the version
+
+Files:
+  ~/.airdrop/known.json  Names remembered for receivers; delete it, with green
+                         closed, to forget them
+";
+
 fn main() -> io::Result<()> {
-    // Files can hardly be called that, so these never shadow an item to send.
+    // Only the first argument is checked: a file named `--agent` is not worth supporting.
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--agent") => agent::run(),
         Some("--send") => agent::send::run(&args[2..]),
+        Some("-h" | "--help") => {
+            print!("green {}\n{HELP}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("green {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        // A file whose name starts with `-` can still be passed as `./-name`.
+        Some(flag) if flag.starts_with('-') => {
+            eprintln!("green: unknown option {flag}\nTry green --help");
+            std::process::exit(2);
+        }
         _ => {}
     }
     let (tx, rx) = mpsc::channel();
@@ -60,6 +95,13 @@ fn main() -> io::Result<()> {
         .unwrap_or_else(|_| "/".into());
     let mut app = App::new(backend.clone(), tx.clone(), start);
     app.add_items(args.into_iter().skip(1));
+    // Closing the window (SIGHUP) or a logout (SIGTERM) would kill green on the spot, and
+    // `App`'s drop with it: transfers left running, zips left in $TMPDIR. A flag ends the loop
+    // instead. A handler, not SIG_IGN: an ignored signal stays ignored in the children.
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGHUP, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
     backend.spawn_agent(tx);
 
     let mut terminal = ratatui::init();
@@ -71,15 +113,24 @@ fn main() -> io::Result<()> {
         ratatui_hook(info);
     }));
     let res = execute!(io::stdout(), EnableBracketedPaste)
-        .and_then(|()| run(&mut terminal, &mut app, &rx));
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+        .and_then(|()| run(&mut terminal, &mut app, &rx, &stop));
+    // Errors ignored: after a hangup the terminal is gone, and ratatui's `restore` and
+    // Terminal's drop print theirs with `eprintln!`, which panics there before `app` drops.
+    let _ = execute!(io::stdout(), DisableBracketedPaste, Show);
+    let _ = ratatui::try_restore();
+    mem::forget(terminal);
     // Dropping `app` stops the transfers and deletes the zips.
+    drop(app);
     res
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>) -> io::Result<()> {
-    while !app.quit {
+fn run(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    rx: &Receiver<Msg>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    while !app.quit && !stop.load(Ordering::Relaxed) {
         terminal.draw(|f| ui::draw(f, app))?;
         if event::poll(FRAME)? {
             match event::read()? {

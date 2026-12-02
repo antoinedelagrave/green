@@ -7,15 +7,15 @@
 use std::env;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, List, ListItem, Paragraph, Wrap};
 
 use std::path::Path;
 
-use crate::app::{App, Link, Pack, Prompt, Transfer, View};
-use crate::backend::{Outcome, Progress};
+use crate::app::{App, Focus, Link, Pack, Prompt, Transfer, View};
+use crate::backend::Outcome;
 use crate::nearby::Device;
 
 /// Keys, labels, the active pane, progress.
@@ -36,9 +36,9 @@ const HELP: &[(&str, &str)] = &[
     ("space", "mark"),
     ("/", "filter"),
     ("tab", "nearby"),
+    ("←/→", "focus"),
     ("n", "label"),
     ("f", "files"),
-    ("a", "add"),
     ("x/X", "remove/clear"),
     ("z", "zip"),
     ("enter", "send"),
@@ -67,8 +67,6 @@ const MAX_TRANSFER_ROWS: usize = 6;
 const BAR_WIDTH: usize = 20;
 /// The animation moves one cell per tick.
 const TICK_MS: u128 = 100;
-/// Cells between two packets in flight.
-const PACKET_GAP: usize = 4;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let rows =
@@ -154,6 +152,7 @@ fn outcome_color(t: &Transfer) -> Color {
 /// Queued items: paths by file name (the full path is what gets sent), folders marked, URLs
 /// in full. With zipping on, the title names the zip and URLs say they go beside it.
 fn items_list(app: &App) -> List<'static> {
+    let active = app.browser.is_none() && app.view == View::Receivers && app.focus == Focus::Items;
     let zipping = app.zip_name.is_some() && !app.paths().is_empty();
     let rows: Vec<ListItem<'static>> = app
         .items
@@ -174,10 +173,11 @@ fn items_list(app: &App) -> List<'static> {
         })
         .collect();
     let title = match &app.zip_name {
-        Some(name) => format!(" Items ({}) → {name}.zip ", app.items.len()),
-        None => format!(" Items ({}) ", app.items.len()),
+        Some(name) => format!(" Items to send ({}) → {name}.zip ", app.items.len()),
+        None => format!(" Items to send ({}) ", app.items.len()),
     };
-    List::new(rows).block(pane(title, false))
+    let list = List::new(rows).block(pane(title, active));
+    if active { highlighted(list) } else { list }
 }
 
 fn draw_receivers(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) {
@@ -198,7 +198,40 @@ fn draw_receivers(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>
             device_details(f, app, details);
         }
     }
-    f.render_widget(items, items_area);
+    draw_items(f, app, items_area, items);
+}
+
+/// The items pane; empty, it says how to fill it, centered.
+fn draw_items(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) {
+    f.render_stateful_widget(items, area, &mut app.items_state);
+    if !app.items.is_empty() {
+        return;
+    }
+    let text = match app.browser {
+        Some(_) => "space picks a file or a folder",
+        None => "press f to pick files, or drop them here",
+    };
+    hint(f, area, text);
+}
+
+/// What an empty pane says, centered in dim italics.
+fn hint(f: &mut Frame, area: Rect, text: impl Into<String>) {
+    let [middle] = Layout::vertical([Constraint::Length(1)])
+        .flex(Flex::Center)
+        .areas(area.inner(Margin::new(1, 1)));
+    f.render_widget(
+        Paragraph::new(text.into().dim().italic()).centered(),
+        middle,
+    );
+}
+
+/// What an empty list of `what` says: still looking, nothing matches the filter, or none.
+fn empty_list_hint(app: &App, looking: &str, none: &str, total: usize) -> String {
+    match (app.scanned, total, app.filter.is_empty()) {
+        (false, ..) => looking.into(),
+        (true, 0, _) | (true, _, true) => none.into(),
+        (true, _, false) => format!("nothing matches /{}, esc clears", app.filter),
+    }
 }
 
 /// ` Name (n) `, ` Name (shown/n match /q) `, or ` Name (scanning...) `.
@@ -226,6 +259,10 @@ fn receiver_list(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|p| {
             let mut spans = vec![check(app.marked.contains(&p.id)), p.label.clone().bold()];
+            if p.remembered {
+                // Its own color, so a broadcast name cannot pass for a remembered one.
+                spans.push("  remembered, unverified".fg(WARN));
+            }
             if !p.mode.is_empty() {
                 let mode = format!("  {}", p.mode.replace('_', " "));
                 spans.push(Span::styled(mode, mode_style(&p.mode)));
@@ -242,8 +279,18 @@ fn receiver_list(f: &mut Frame, app: &mut App, area: Rect) {
         Some(e) => Span::from(format!(" {e} ")).fg(BAD),
         None => Span::from(app.scan_note.clone()).fg(WARN),
     };
-    let list = highlighted(List::new(rows)).block(pane(title, true).title_bottom(note));
+    let active = app.focus == Focus::Receivers;
+    let empty = rows.is_empty();
+    let list = highlighted(List::new(rows)).block(pane(title, active).title_bottom(note));
     f.render_stateful_widget(list, area, &mut app.peer_state);
+    if empty {
+        let looking = "looking for AirDrop receivers...";
+        hint(
+            f,
+            area,
+            empty_list_hint(app, looking, "no receiver in reach yet", app.peers.len()),
+        );
+    }
 }
 
 fn receiver_details(f: &mut Frame, app: &App, area: Rect) {
@@ -262,13 +309,16 @@ fn receiver_details(f: &mut Frame, app: &App, area: Rect) {
                 })
                 .collect(),
         ),
-        None => (
-            " Details ".into(),
-            vec![Line::from("no receiver selected".dim())],
-        ),
+        None => {
+            let block = pane(" Details ", app.focus == Focus::Details);
+            f.render_widget(block, area);
+            return hint(f, area, "no receiver selected");
+        }
     };
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    f.render_widget(text.block(pane(head, false)), area);
+    let text = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.details_scroll, 0));
+    f.render_widget(text.block(pane(head, app.focus == Focus::Details)), area);
 }
 
 /// Four signal bars, the strong ones lit.
@@ -318,14 +368,27 @@ fn nearby_list(f: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
-    let list = highlighted(List::new(rows)).block(pane(title, true));
+    let mut block = pane(title, true);
+    if let Some(e) = &app.ble_error {
+        block = block.title_bottom(Span::from(format!(" {e} ")).fg(BAD));
+    }
+    let empty = rows.is_empty();
+    let list = highlighted(List::new(rows)).block(block);
     f.render_stateful_widget(list, area, &mut app.nearby_state);
+    if empty {
+        let looking = "listening over Bluetooth...";
+        hint(
+            f,
+            area,
+            empty_list_hint(app, looking, "no Apple device heard yet", app.nearby.len()),
+        );
+    }
 }
 
 fn device_details(f: &mut Frame, app: &App, area: Rect) {
     let Some(d) = app.selected_device() else {
-        let empty = Paragraph::new("no device selected".dim());
-        return f.render_widget(empty.block(pane(" Details ", false)), area);
+        f.render_widget(pane(" Details ", false), area);
+        return hint(f, area, "no device selected");
     };
     let row = |k: &str, v: Span<'static>| Line::from(vec![format!("{k:<9}").fg(ACCENT), v]);
     let mut lines = vec![
@@ -393,12 +456,20 @@ fn draw_browser(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) 
     );
     let error = Span::from(b.error.clone().unwrap_or_default()).fg(BAD);
     let block = pane(format!(" {path} "), true).title_bottom(error);
+    let empty = match b.entries.iter().all(|e| e.is_parent()) {
+        false => None,
+        true if b.hidden => Some("empty folder"),
+        true => Some("empty folder, or only dotfiles (. shows them)"),
+    };
     f.render_stateful_widget(
         highlighted(List::new(rows)).block(block),
         left,
         &mut b.state,
     );
-    f.render_widget(items, right);
+    if let Some(text) = empty {
+        hint(f, left, text);
+    }
+    draw_items(f, app, right, items);
 }
 
 fn pack_row(p: &Pack) -> ListItem<'_> {
@@ -415,41 +486,38 @@ fn pack_row(p: &Pack) -> ListItem<'_> {
     ListItem::new(Line::from(line))
 }
 
-/// Our antenna, BAR_WIDTH cells of air, the receiver's antenna. What it draws is real: the
-/// backend's stage, and the bytes received piled up at the receiver's end. Only the motion
-/// (waves, packets) is decoration; it runs on our clock, so it does not prove bytes flow.
-fn channel(
-    link: Link,
-    progress: Option<Progress>,
-    outcome: Option<Outcome>,
-    tick: u64,
-) -> Vec<Span<'static>> {
+/// Our antenna `>` and the receiver's `<`, a Y turned on its side at each end, joined by a
+/// solid signal line of BAR_WIDTH `~`: the two vertices and the photon line of a Feynman
+/// diagram. While the transfer runs, one bright packet travels the line; when it ends, the
+/// whole line takes the outcome's color. The stage is real, the packet is decoration on our
+/// clock (progress is the percentage beside it).
+fn channel(link: Link, outcome: Option<Outcome>, tick: u64) -> Vec<Span<'static>> {
     let (w, t) = (BAR_WIDTH, tick as usize);
-    let have = progress.map_or(0, |(done, total)| bar(done, total, w));
-    let air = |i: usize| -> Span<'static> {
-        match (outcome, link) {
-            (Some(Outcome::Sent), _) => "━".fg(GOOD),
-            (Some(o), _) if i == w / 2 => "╳".fg(if o == Outcome::Canceled { WARN } else { BAD }),
-            (Some(_), _) => "·".dim(),
-            // Waves that die out before they reach anyone.
-            (None, Link::Connecting) if i < w / 2 && i % 6 == t % 6 => ")".fg(ACCENT),
-            (None, Link::Connecting) => " ".into(),
-            (None, Link::Waiting) => "·".dim(),
-            (None, Link::Sending) if i >= w - have => "━".fg(ACCENT),
-            (None, Link::Sending) if i % PACKET_GAP == t % PACKET_GAP => "•".fg(ACCENT).bold(),
-            (None, Link::Sending) => "·".dim(),
+    let line = |i: usize| -> Span<'static> {
+        match outcome {
+            Some(Outcome::Sent) => "~".fg(GOOD),
+            Some(Outcome::Canceled) => "~".fg(WARN),
+            Some(Outcome::Failed) => "~".fg(BAD),
+            None if i == t % w => "~".fg(ACCENT).bold(),
+            None => "~".dim(),
         }
     };
     let (mine, theirs) = match (outcome, link) {
-        (Some(Outcome::Sent), _) => ("Y".fg(GOOD), "Y".fg(GOOD)),
-        (Some(_), _) => ("Y".dim(), "Y".dim()),
+        (Some(o), _) => {
+            let c = match o {
+                Outcome::Sent => GOOD,
+                Outcome::Canceled => WARN,
+                Outcome::Failed => BAD,
+            };
+            (">".fg(c), "<".fg(c))
+        }
         // The receiver's prompt is up: a question blinking at their end.
-        (None, Link::Waiting) if t / 5 % 2 == 1 => ("Y".fg(ACCENT).bold(), "?".fg(ACCENT).bold()),
-        (None, Link::Connecting) => ("Y".fg(ACCENT).bold(), "Y".dim()),
-        (None, _) => ("Y".fg(ACCENT).bold(), "Y".fg(ACCENT)),
+        (None, Link::Waiting) if t / 5 % 2 == 1 => (">".fg(ACCENT).bold(), "?".fg(ACCENT).bold()),
+        (None, Link::Connecting) => (">".fg(ACCENT).bold(), "<".dim()),
+        (None, _) => (">".fg(ACCENT).bold(), "<".fg(ACCENT)),
     };
     std::iter::once(mine)
-        .chain((0..w).map(air))
+        .chain((0..w).map(line))
         .chain([theirs])
         .collect()
 }
@@ -464,7 +532,7 @@ fn draw_transfers(f: &mut Frame, app: &App, area: Rect) {
             let pad = names.unwrap_or(0) - width(&t.name) + 2;
             let tick = (t.started.elapsed().as_millis() / TICK_MS) as u64;
             let mut line = vec![t.name.clone().bold(), " ".repeat(pad).into()];
-            line.extend(channel(t.link, t.progress, t.outcome, tick));
+            line.extend(channel(t.link, t.outcome, tick));
             line.extend(["  ".into(), t.state.clone().fg(outcome_color(t))]);
             if t.running() {
                 line.push(format!("  {}s", t.started.elapsed().as_secs()).dim());
@@ -483,14 +551,8 @@ fn draw_transfers(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn help_line(app: &App) -> Line<'_> {
-    let prompt = if app.browser.is_some() {
-        None
-    } else {
-        app.prompt
-    };
-    if let Some(p) = prompt {
+    if let Some(p) = app.prompt {
         let (label, text) = match p {
-            Prompt::Add => ("add path or URL: ", &app.add_buf),
             Prompt::Filter => ("filter: ", &app.filter),
             Prompt::Zip => ("zip name: ", &app.zip_buf),
             Prompt::Label => ("label: ", &app.label_buf),
@@ -520,15 +582,6 @@ fn help_line(app: &App) -> Line<'_> {
         })
         .collect();
     Line::from(spans)
-}
-
-/// Filled cells of a `width`-cell progress bar.
-fn bar(done: u64, total: u64, width: usize) -> usize {
-    if total == 0 {
-        return 0;
-    }
-    let filled = u128::from(done.min(total)) * width as u128 / u128::from(total);
-    filled as usize
 }
 
 /// Decimal units, as Finder shows them.
@@ -573,7 +626,7 @@ mod tests {
     fn app(dir: &std::path::Path) -> App {
         let (tx, _rx) = mpsc::channel();
         App::new(
-            Backend::new("/nonexistent/airdrop"),
+            Backend::new("/nonexistent/green"),
             tx,
             fs::canonicalize(dir).unwrap(),
         )
@@ -602,12 +655,17 @@ mod tests {
 
     /// Foreground color of the first cell of the first occurrence of `needle`.
     fn fg_of(buf: &Buffer, needle: &str) -> Color {
+        cell_of(buf, needle).fg
+    }
+
+    /// The cell where `needle` starts on screen.
+    fn cell_of<'b>(buf: &'b Buffer, needle: &str) -> &'b ratatui::buffer::Cell {
         for y in 0..buf.area.height {
             let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
             let line = row.concat();
             if let Some(byte) = line.find(needle) {
                 let x = line[..byte].chars().count() as u16;
-                return buf[(x, y)].fg;
+                return &buf[(x, y)];
             }
         }
         panic!("{needle:?} not on screen:\n{}", text(buf));
@@ -634,44 +692,43 @@ mod tests {
     }
 
     #[test]
-    fn channel_draws_the_stage_and_piles_bytes_at_the_receiver() {
-        let frame = |link, progress, outcome, tick| -> String {
-            let spans = channel(link, progress, outcome, tick);
-            spans.iter().map(|s| s.content.as_ref()).collect()
+    fn channel_is_one_solid_line_with_one_packet() {
+        // The packet shows as `^`: in the terminal it is the same `~`, only bright.
+        let frame = |link, outcome, tick| -> String {
+            let spans = channel(link, outcome, tick);
+            let bright =
+                |s: &Span| s.content == "~" && s.style.add_modifier.contains(Modifier::BOLD);
+            spans
+                .iter()
+                .map(|s| if bright(s) { "^" } else { s.content.as_ref() })
+                .collect()
         };
-        let running = [Link::Connecting, Link::Waiting, Link::Sending];
-        let ended = [Outcome::Sent, Outcome::Canceled, Outcome::Failed];
-        // Every frame is as wide, so the rows of parallel transfers stay aligned.
-        for tick in 0..12 {
-            for link in running {
-                assert_eq!(frame(link, Some((3, 10)), None, tick).chars().count(), 22);
-            }
-            for o in ended {
-                let f = frame(Link::Sending, None, Some(o), tick);
-                assert_eq!(f.chars().count(), 22);
-            }
+        let line = |packet: usize| -> String {
+            (0..20)
+                .map(|i| if i == packet { '^' } else { '~' })
+                .collect()
+        };
+        for link in [Link::Connecting, Link::Waiting, Link::Sending] {
+            assert_eq!(frame(link, None, 0), format!(">{}<", line(0)));
+            assert_eq!(frame(link, None, 3).len(), 22);
         }
-        let sending = |tick| frame(Link::Sending, Some((3, 10)), None, tick);
-        assert_eq!(sending(0), "Y•···•···•···•·━━━━━━Y");
-        assert_eq!(sending(1), "Y·•···•···•···•━━━━━━Y");
-        let done = frame(Link::Sending, Some((10, 10)), None, 3);
-        assert_eq!(done, format!("Y{}Y", "━".repeat(20)));
-        let connecting = frame(Link::Connecting, None, None, 1);
-        assert_eq!(connecting, format!("Y )     ){}Y", " ".repeat(12)));
-        assert!(frame(Link::Waiting, None, None, 0).ends_with("·Y"));
-        assert!(frame(Link::Waiting, None, None, 5).ends_with("·?"));
-        let failed = frame(Link::Sending, None, Some(Outcome::Failed), 0);
-        assert_eq!(failed, "Y··········╳·········Y");
-    }
-
-    #[test]
-    fn fills_the_bar_proportionally() {
-        assert_eq!(bar(0, 10, 20), 0);
-        assert_eq!(bar(3, 10, 20), 6);
-        assert_eq!(bar(10, 10, 20), 20);
-        assert_eq!(bar(15, 10, 20), 20);
-        assert_eq!(bar(5, 0, 20), 0);
-        assert_eq!(bar(u64::MAX, u64::MAX, 20), 20);
+        // It travels one cell per tick and starts over at our end.
+        assert_eq!(frame(Link::Sending, None, 7), format!(">{}<", line(7)));
+        assert_eq!(frame(Link::Sending, None, 21), format!(">{}<", line(1)));
+        assert!(frame(Link::Waiting, None, 5).ends_with("~?"));
+        // Ended: fully connected, no packet, the whole line in the outcome's color.
+        for (o, color) in [
+            (Outcome::Sent, GOOD),
+            (Outcome::Canceled, WARN),
+            (Outcome::Failed, BAD),
+        ] {
+            let spans = channel(Link::Sending, Some(o), 4);
+            assert_eq!(
+                frame(Link::Sending, Some(o), 4),
+                format!(">{}<", "~".repeat(20))
+            );
+            assert!(spans.iter().all(|s| s.style.fg == Some(color)), "{o:?}");
+        }
     }
 
     #[test]
@@ -690,10 +747,10 @@ mod tests {
         let mut a = app(tmp.path());
         a.on_msg(Msg::Scan(Ok(json!({
             "peers": [
-                {"id": "a", "name": "Fake iPhone", "mode": "everyone", "raw": {"discover": {}},
+                {"id": "a", "name": "Fake iPhone", "mode": "everyone", "replied": true,
                  "media": {"video_codecs": [{"name": "HEVC"}]}},
-                {"id": "b", "mode": "contacts_only", "raw": {"discover": {}}},
-                {"id": "c", "raw": {"discover": null}, "discover_error": "timed out"}
+                {"id": "b", "mode": "contacts_only", "replied": true},
+                {"id": "c", "replied": false, "discover_error": "timed out"}
             ],
             "likely_hiding": 2
         }))));
@@ -758,7 +815,7 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("> [x] cat.heic  2.5 KB"));
-        assert!(screen.contains("Items (2)"));
+        assert!(screen.contains("Items to send (2)"));
         assert!(screen.contains("space pick"));
         assert_eq!(fg_of(&buf, "raw/"), FOLDER);
         assert_eq!(fg_of(&buf, "https://example.com"), LINK);
@@ -770,7 +827,7 @@ mod tests {
         let bin = fake_backend(
             tmp.path(),
             r#"echo '{"event":"progress","data":{"BytesCopied":3000000,"TotalBytes":10000000}}' >&2
-exec sleep 30"#,
+read _"#,
         );
         let (tx, rx) = mpsc::channel();
         let mut a = App::new(Backend::new(bin), tx, fs::canonicalize(tmp.path()).unwrap());
@@ -778,19 +835,17 @@ exec sleep 30"#,
             json!({"peers": [{"id": "a", "name": "Fake iPhone"}]}),
         )));
         a.add_items(["https://example.com".to_owned()]);
+        press(&mut a, KeyCode::Char(' '));
         press(&mut a, KeyCode::Enter);
         a.on_msg(recv(&rx));
         let buf = render_buffer(&mut a, 100, 20);
         a.cancel();
         let screen = text(&buf);
-        assert!(screen.contains("Fake iPhone  Y"), "{screen}");
-        // 30% of 20 cells piled up at the receiver's antenna.
-        assert!(screen.contains("━━━━━━Y  sending"), "{screen}");
-        assert!(!screen.contains("━━━━━━━Y"), "{screen}");
+        assert!(screen.contains("Fake iPhone  >~"), "{screen}");
+        assert!(screen.contains("~<  sending"), "{screen}");
         assert!(screen.contains(" 30%  3.0 MB of 10.0 MB"));
         assert!(screen.contains("AirDrop code"));
         assert_eq!(fg_of(&buf, "sending"), ACCENT);
-        assert_eq!(fg_of(&buf, "━"), ACCENT);
     }
 
     #[test]
@@ -847,9 +902,10 @@ esac"#,
         a.on_msg(Msg::Scan(Ok(
             json!({"peers": [{"id": "a", "name": "Alice"}]}),
         )));
+        press(&mut a, KeyCode::Char(' '));
         a.add_items([docs.display().to_string(), "https://example.com".into()]);
         let buf = render_buffer(&mut a, 100, 20);
-        assert!(text(&buf).contains("Items (2) "));
+        assert!(text(&buf).contains("Items to send (2) "));
         assert_eq!(fg_of(&buf, "Docs/"), FOLDER);
 
         press(&mut a, KeyCode::Char('z'));
@@ -862,7 +918,7 @@ esac"#,
         let buf = render_buffer(&mut a, 100, 20);
         a.cancel();
         let screen = text(&buf);
-        assert!(screen.contains("Items (2) → Trip.zip"), "{screen}");
+        assert!(screen.contains("Items to send (2) → Trip.zip"), "{screen}");
         assert!(screen.contains("https://example.com  (sent beside the zip)"));
         assert!(screen.contains("Trip.zip  zipping..."));
         assert_eq!(fg_of(&buf, "zipping..."), ACCENT);
@@ -899,11 +955,101 @@ esac"#,
     }
 
     #[test]
+    fn an_empty_items_pane_says_how_to_fill_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        let hint = "press f to pick files, or drop them here";
+        let buf = render_buffer(&mut a, 100, 20);
+        let style = cell_of(&buf, hint).modifier;
+        assert!(
+            style.contains(Modifier::ITALIC | Modifier::DIM),
+            "{style:?}"
+        );
+        a.add_items([tmp.path().display().to_string()]);
+        assert!(!render(&mut a, 100, 20).contains(hint));
+    }
+
+    #[test]
+    fn every_empty_pane_says_why_in_italics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        let italic = |buf: &Buffer, s: &str| cell_of(buf, s).modifier.contains(Modifier::ITALIC);
+        let buf = render_buffer(&mut a, 120, 20);
+        assert!(italic(&buf, "looking for AirDrop receivers..."));
+        assert!(italic(&buf, "no receiver selected"));
+        a.on_msg(Msg::Scan(Ok(
+            json!({"peers": [{"id": "a", "name": "Alice"}]}),
+        )));
+        a.filter = "zz".into();
+        let buf = render_buffer(&mut a, 120, 20);
+        assert!(italic(&buf, "nothing matches /zz, esc clears"));
+        a.filter.clear();
+        press(&mut a, KeyCode::Tab);
+        let buf = render_buffer(&mut a, 120, 20);
+        assert!(italic(&buf, "no Apple device heard yet"));
+        assert!(italic(&buf, "no device selected"));
+        fs::create_dir(tmp.path().join("void")).unwrap();
+        a.browser = Some(crate::browser::Browser::open(tmp.path().join("void")));
+        let buf = render_buffer(&mut a, 120, 20);
+        assert!(italic(
+            &buf,
+            "empty folder, or only dotfiles (. shows them)"
+        ));
+        assert!(italic(&buf, "space picks a file or a folder"));
+    }
+
+    #[test]
+    fn the_items_pane_scrolls_to_every_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        let files = (0..10).map(|i| {
+            let f = tmp.path().join(format!("file{i}.txt"));
+            fs::write(&f, "x").unwrap();
+            f.display().to_string()
+        });
+        a.add_items(files.collect::<Vec<_>>());
+        let screen = render(&mut a, 100, 24);
+        assert!(screen.contains("Items to send (10)"), "{screen}");
+        assert!(!screen.contains("file9.txt"), "only the first rows fit");
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Right);
+        for _ in 0..9 {
+            press(&mut a, KeyCode::Char('j'));
+        }
+        let screen = render(&mut a, 100, 24);
+        assert!(screen.contains("> file9.txt"), "{screen}");
+    }
+
+    #[test]
+    fn a_remembered_name_is_marked_unverified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        a.on_msg(Msg::Scan(Ok(json!({"peers": [
+            {"id": "h", "replied": true, "known": {"name": "Mum", "matched_by": "address"}}
+        ]}))));
+        let buf = render_buffer(&mut a, 120, 20);
+        assert!(text(&buf).contains("Mum  remembered, unverified"));
+        assert_eq!(fg_of(&buf, "remembered, unverified"), WARN);
+    }
+
+    #[test]
+    fn a_bluetooth_error_is_shown_under_nearby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        a.on_msg(Msg::Scan(Ok(
+            json!({"peers": [], "ble": [], "ble_error": "Bluetooth is off"}),
+        )));
+        press(&mut a, KeyCode::Tab);
+        let buf = render_buffer(&mut a, 100, 20);
+        assert_eq!(fg_of(&buf, "Bluetooth is off"), BAD);
+    }
+
+    #[test]
     fn the_label_prompt_is_shown() {
         let tmp = tempfile::tempdir().unwrap();
         let mut a = app(tmp.path());
         a.on_msg(Msg::Scan(Ok(
-            json!({"peers": [{"id": "h", "raw": {"discover": {}}}]}),
+            json!({"peers": [{"id": "h", "replied": true}]}),
         )));
         press(&mut a, KeyCode::Char('n'));
         a.label_buf = "Mum".into();

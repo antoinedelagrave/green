@@ -1,4 +1,4 @@
-//! Test helpers: a scripted stand-in for the `airdrop` binary and the agent.
+//! Test helpers: a scripted stand-in for the agent and the sender.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -10,7 +10,7 @@ use crate::backend::Msg;
 
 /// Writes an executable `sh` script to `dir` and returns its path, for `Backend::new`.
 pub fn fake_backend(dir: &Path, body: &str) -> String {
-    let path = dir.join("fake-airdrop");
+    let path = dir.join("fake-backend");
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path.display().to_string()

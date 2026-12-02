@@ -22,13 +22,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::ble::BleDevice;
-use super::caps::{Features, Media};
+use super::caps::{self, Media};
 use super::dnssd::DnsRef;
 use super::known::{self, Known, Sighting, Store};
 use super::probe;
+use crate::nearby::AIRDROP_RANGE_DBM;
 
-/// A Bluetooth device at least this strong is within AirDrop's reach, about.
-pub const MIN_RSSI: i32 = -65;
 /// Receivers tracked at once: more is a flood, not a room.
 const MAX_PEERS: usize = 256;
 /// Addresses kept per receiver and interface.
@@ -47,8 +46,8 @@ pub enum Mode {
     ContactsOnly,
 }
 
-/// A receiver advertising `_airdrop._tcp`. Serialized as `airdrop list --json` prints it.
-#[derive(Debug, Serialize)]
+/// A receiver advertising `_airdrop._tcp`, as the snapshot carries it.
+#[derive(Debug, Default, Serialize)]
 pub struct Peer {
     /// Bonjour instance name: what `send` takes.
     pub id: String,
@@ -59,13 +58,15 @@ pub struct Peer {
     /// `None` until it answers `/Discover`.
     pub mode: Option<Mode>,
     pub network: Network,
-    pub features: Option<Features>,
+    /// Known TXT `flags` bits that are set.
+    pub features: Vec<&'static str>,
     pub media: Option<Media>,
     /// Why `/Discover` failed, once every address asked has failed.
     pub discover_error: Option<String>,
     /// The name remembered for it, when it withholds its own.
     pub known: Option<Known>,
-    pub raw: Raw,
+    /// It answered `/Discover`.
+    pub replied: bool,
     /// A `/Discover` request is out.
     pub probing: bool,
     /// Interface index to what runs there.
@@ -112,13 +113,6 @@ pub struct Network {
     pub response_ms: Option<u64>,
 }
 
-/// Everything as received, for fields nothing interprets.
-#[derive(Debug, Default, Serialize)]
-pub struct Raw {
-    pub txt: BTreeMap<String, String>,
-    pub discover: Option<Value>,
-}
-
 /// One `/Discover` request to make.
 #[derive(Debug, PartialEq)]
 pub struct Probe {
@@ -144,24 +138,8 @@ impl Peer {
     fn new(id: String, generation: u64) -> Peer {
         Peer {
             id,
-            name: None,
-            model: None,
-            airdropable: None,
-            mode: None,
-            network: Network::default(),
-            features: None,
-            media: None,
-            discover_error: None,
-            known: None,
-            raw: Raw::default(),
-            probing: false,
-            links: BTreeMap::new(),
             generation,
-            inflight: 0,
-            tried: Vec::new(),
-            retry_at: None,
-            backoff: Duration::ZERO,
-            local: false,
+            ..Peer::default()
         }
     }
 
@@ -184,7 +162,7 @@ impl Peer {
         let (Some(host), Some(port)) = (&self.network.host, self.network.port) else {
             return Vec::new();
         };
-        if self.local || self.raw.discover.is_some() {
+        if self.local || self.replied {
             return Vec::new();
         }
         let fresh: Vec<String> = self
@@ -223,7 +201,7 @@ impl Peer {
         self.network.responded_via = Some(r.via);
         self.network.response_ms = Some(r.response_ms);
         self.discover_error = None;
-        self.raw.discover = Some(r.reply);
+        self.replied = true;
     }
 }
 
@@ -354,8 +332,8 @@ impl Room {
         p.features = txt
             .get("flags")
             .and_then(|f| f.parse().ok())
-            .map(Features::decode);
-        p.raw.txt = txt;
+            .map(caps::features)
+            .unwrap_or_default();
         self.dirty = true;
         let Some(link) = p.links.get_mut(&iface) else {
             return false;
@@ -426,11 +404,11 @@ impl Room {
         p.inflight = p.inflight.saturating_sub(1);
         p.probing = p.inflight > 0;
         match result {
-            Ok(r) if p.raw.discover.is_none() => {
+            Ok(r) if !p.replied => {
                 p.answered(r);
                 (p.retry_at, p.backoff) = (None, Duration::ZERO);
             }
-            Err(e) if p.raw.discover.is_none() && !p.probing => {
+            Err(e) if !p.replied && !p.probing => {
                 p.discover_error = Some(e);
                 p.backoff = (p.backoff * 2).clamp(BACKOFF, MAX_BACKOFF);
                 p.retry_at = Some(Instant::now() + p.backoff);
@@ -508,27 +486,28 @@ impl Room {
         self.dirty = true;
     }
 
-    /// The room as `airdrop list --json --debug` prints it: receivers with an address that is
-    /// not this Mac's, every Apple device Bluetooth hears, and how many of those close enough
-    /// have AirDrop on but show no receiver.
+    /// What the TUI shows: receivers with an address that is not this Mac's, in the order they
+    /// arrived (rows never move, newcomers go last), every Apple device Bluetooth hears, and
+    /// how many of those close enough have AirDrop on but show no receiver.
     pub fn snapshot(&self, ble: Result<Vec<BleDevice>, String>) -> Value {
-        let peers: Vec<&Peer> = self
+        let mut peers: Vec<&Peer> = self
             .peers
             .values()
             .filter(|p| !p.local && !p.network.addresses.is_empty())
             .collect();
+        peers.sort_by_key(|p| p.generation);
         let (ble, ble_error) = match ble {
             Ok(devices) => (devices, None),
             Err(e) => (Vec::new(), Some(e)),
         };
-        let hidden: Vec<&BleDevice> = ble.iter().filter(|d| d.airdrop == Some(true)).collect();
-        let near = hidden.iter().filter(|d| d.rssi >= MIN_RSSI).count();
+        let near = ble
+            .iter()
+            .filter(|d| d.airdrop == Some(true) && i64::from(d.rssi) >= AIRDROP_RANGE_DBM)
+            .count();
         json!({
             "peers": peers,
-            "hidden": hidden,
             "likely_hiding": near.saturating_sub(peers.len()),
-            "min_rssi": MIN_RSSI,
-            "hidden_error": ble_error,
+            "ble_error": ble_error,
             "ble": ble,
             "store_error": self.store_error,
         })
@@ -792,8 +771,29 @@ mod tests {
         assert_eq!(doc["peers"][0]["probing"], true);
         assert_eq!(doc["peers"][0]["network"]["interfaces"], json!(["awdl0"]));
         assert_eq!(doc["likely_hiding"], 1);
-        assert_eq!(doc["hidden"].as_array().unwrap().len(), 3);
         let failed = room.snapshot(Err("Bluetooth is off".into()));
-        assert_eq!(failed["hidden_error"], "Bluetooth is off");
+        assert_eq!(failed["ble_error"], "Bluetooth is off");
+    }
+
+    #[test]
+    fn receivers_are_listed_in_order_of_arrival() {
+        // Sorted by Bonjour ID, which is random, a newcomer would land anywhere and push the
+        // rows below it under the cursor.
+        let mut room = Room::new(None);
+        for id in ["c", "a", "b"] {
+            arrive(&mut room, id, &["fe80::1%awdl0"]);
+        }
+        let ids = |room: &Room| -> Vec<String> {
+            room.snapshot(Ok(vec![]))["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&room), ["c", "a", "b"]);
+        room.interface_removed("a", AWDL);
+        arrive(&mut room, "a", &["fe80::1%awdl0"]);
+        assert_eq!(ids(&room), ["c", "b", "a"], "back again is new again");
     }
 }

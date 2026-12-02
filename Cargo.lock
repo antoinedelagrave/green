@@ -12,25 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "airdrop-tui"
-version = "0.1.0"
-dependencies = [
- "core-foundation",
- "native-tls",
- "objc2",
- "objc2-core-bluetooth",
- "objc2-foundation",
- "plist",
- "portable-pty",
- "ratatui",
- "serde",
- "serde_json",
- "socket2",
- "tempfile",
- "vt100",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -521,6 +502,26 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
+]
+
+[[package]]
+name = "green-tui"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "native-tls",
+ "objc2",
+ "objc2-core-bluetooth",
+ "objc2-foundation",
+ "plist",
+ "portable-pty",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "socket2",
+ "tempfile",
+ "vt100",
 ]
 
 [[package]]

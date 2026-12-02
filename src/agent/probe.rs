@@ -5,8 +5,9 @@
 //!
 //! Anything that advertises `_airdrop._tcp` gets asked, so the reply is hostile input: it is
 //! read under one deadline for the whole exchange, at most `MAX_REPLY` bytes, lines of at
-//! most `MAX_LINE`, nesting of at most `MAX_DEPTH`. A receiver that breaks a limit gets an
-//! error, never the agent's memory, stack or time.
+//! most `MAX_LINE`, nesting of at most `MAX_DEPTH`, decoding to at most `MAX_EVENTS` values
+//! and `MAX_DECODED` bytes. A receiver that breaks a limit gets an error, never the agent's
+//! memory, stack or time.
 //!
 //! Adapted from zemse/macos-airdrop (MIT, LICENSES/macos-airdrop-MIT.txt).
 
@@ -29,6 +30,10 @@ const MAX_LINE: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 /// Real replies nest 5 deep. Kept far below the TUI's JSON limit (128) and the stack.
 pub const MAX_DEPTH: usize = 16;
+/// A binary plist can point at one object from many places, so a reply under `MAX_REPLY` can
+/// still decode to gigabytes. Real replies are a few dozen values.
+const MAX_EVENTS: usize = 4096;
+const MAX_DECODED: usize = 4 * MAX_REPLY;
 
 unsafe extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, len: u32) -> i32;
@@ -88,12 +93,22 @@ fn plist_to_json(v: &plist::Value) -> Value {
     }
 }
 
-/// The reply plist as JSON. Its nesting is checked on the event stream, which reads without
-/// recursion, before the recursive parse could overflow the stack.
+/// The reply plist as JSON. Its nesting and size are checked on the event stream, which reads
+/// without recursion, before the recursive parse could overflow the stack or the memory.
 fn parse_reply(body: &[u8]) -> Result<Value, String> {
-    let mut depth = 0usize;
+    let (mut depth, mut events, mut decoded) = (0usize, 0usize, 0usize);
     for event in plist::stream::Reader::new(Cursor::new(body)) {
-        match event.map_err(|e| e.to_string())? {
+        let event = event.map_err(|e| e.to_string())?;
+        events += 1;
+        decoded += match &event {
+            Event::String(s) => s.len(),
+            Event::Data(d) => d.len(),
+            _ => 0,
+        };
+        if events > MAX_EVENTS || decoded > MAX_DECODED {
+            return Err("reply expands past its limits".into());
+        }
+        match event {
             Event::StartArray(_) | Event::StartDictionary(_) => {
                 depth += 1;
                 if depth > MAX_DEPTH {
@@ -243,8 +258,9 @@ fn read_response(r: &mut impl BufRead) -> Result<(u16, Vec<u8>), String> {
     Ok((status, body))
 }
 
-/// Asks the receiver at `address` (resolved for `host`) who it is. The whole exchange,
-/// connection and TLS included, takes at most `timeout`.
+/// Asks the receiver at `address` (resolved for `host`) who it is. Connecting and every read,
+/// TLS included, share one deadline `timeout` from the start; the request is small enough
+/// that writing it never waits on the receiver.
 pub fn discover(
     address: &str,
     port: u16,
@@ -314,7 +330,7 @@ mod tests {
 
     #[test]
     fn oversized_replies_are_refused_before_allocating() {
-        // Each of these used to abort the agent or panic its probe thread.
+        // Without the size checks, each of these aborts the agent or panics its probe thread.
         let huge = b"HTTP/1.1 200 OK\r\nContent-Length: 1125899906842624\r\n\r\n";
         let wraps =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nfffffffffffffffe\r\n";
@@ -341,9 +357,41 @@ mod tests {
         );
     }
 
+    /// A binary plist: an array of `n` references to one string of `len` bytes. It names each
+    /// object once and may point at it from many places, so a small reply can decode big.
+    fn shared(n: u16, len: u16) -> Vec<u8> {
+        let mut body = b"bplist00".to_vec();
+        body.extend([0xaf, 0x11]);
+        body.extend(n.to_be_bytes());
+        body.extend(std::iter::repeat_n(1u8, n.into()));
+        let string_at = body.len() as u16;
+        body.extend([0x5f, 0x11]);
+        body.extend(len.to_be_bytes());
+        body.extend(std::iter::repeat_n(b'x', len.into()));
+        let table_at = body.len() as u64;
+        body.extend([0, 8]);
+        body.extend(string_at.to_be_bytes());
+        // Trailer: offset size 2, reference size 1, 2 objects, top is 0, then the table.
+        body.extend([0, 0, 0, 0, 0, 0, 2, 1]);
+        body.extend(2u64.to_be_bytes());
+        body.extend(0u64.to_be_bytes());
+        body.extend(table_at.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn shared_references_cannot_blow_a_small_reply_up() {
+        // Each budget alone: 5000 one-byte strings are too many values (no byte limit near),
+        // 300 references to 1000 bytes too many bytes (1 KB that decodes to 300 KB).
+        for (n, len) in [(5000, 1), (300, 1000)] {
+            let e = parse_reply(&shared(n, len)).unwrap_err();
+            assert_eq!(e, "reply expands past its limits", "{n} x {len}");
+        }
+    }
+
     #[test]
     fn deep_replies_are_refused_without_recursing() {
-        // 20000 levels overflowed the stack (a whole-process abort) in the recursive parse.
+        // 20000 levels overflow the stack (a whole-process abort) in a recursive parse.
         let n = 20_000;
         let xml = format!(
             r#"<?xml version="1.0"?><plist version="1.0">{}{}</plist>"#,

@@ -1,13 +1,14 @@
-//! Apple devices heard over Bluetooth LE during a scan (`airdrop list --debug`), with what
+//! Apple devices heard over Bluetooth LE, as the agent's snapshot reports them, with what
 //! their Continuity broadcasts say: kind, AirDrop on or off, locked, Wi-Fi, on a call,
 //! AirPods battery... They cannot be matched to AirDrop receivers (separate radios, rotating
-//! random identifiers) and never broadcast a name, so this is a view of the room, not a list
+//! random identifiers) and rarely broadcast a name, so this is a view of the room, not a list
 //! of targets. The decoding comes from reverse engineering and can be wrong on new systems;
-//! the backend marks the parts it is unsure of as unverified.
+//! the agent marks the parts it is unsure of as unverified.
 
 use serde_json::Value;
 
-/// Signal at or above this is about the reach of AirDrop (the backend's threshold).
+/// Signal at or above this is about the reach of AirDrop. The agent counts likely hiding
+/// receivers with it too.
 pub const AIRDROP_RANGE_DBM: i64 = -65;
 
 pub struct Device {
@@ -27,19 +28,15 @@ pub struct Message {
     pub unverified: Vec<String>,
 }
 
-/// Every Apple device of the scan (all of them with `--debug`, else only those with AirDrop
-/// on), strongest signal first.
+/// Every Apple device of the scan, strongest signal first.
 pub fn devices(scan: &Value) -> Vec<Device> {
-    let list = match scan["ble"].as_array() {
-        Some(all) => all,
-        None => scan["hidden"].as_array().map_or(&[][..], Vec::as_slice),
-    };
+    let list = scan["ble"].as_array().map_or(&[][..], Vec::as_slice);
     let mut v: Vec<Device> = list.iter().map(Device::from_json).collect();
     v.sort_by_key(|d| -d.rssi);
     v
 }
 
-fn strings(v: &Value) -> Vec<String> {
+pub fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
             a.iter()
@@ -154,15 +151,12 @@ mod tests {
     }
 
     #[test]
-    fn prefers_every_device_and_sorts_by_signal() {
+    fn sorts_by_signal() {
         let scan = json!({
-            "hidden": [{"id": "h", "rssi": -40}],
             "ble": [{"id": "far", "rssi": -80}, {"id": "near", "rssi": -45}]
         });
         let ids: Vec<_> = devices(&scan).into_iter().map(|d| d.id).collect();
         assert_eq!(ids, ["near", "far"]);
-        let only_hidden = json!({"hidden": [{"id": "h", "rssi": -40}]});
-        assert_eq!(devices(&only_hidden)[0].id, "h");
         assert!(devices(&json!({})).is_empty());
     }
 

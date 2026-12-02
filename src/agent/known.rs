@@ -1,18 +1,26 @@
 //! Remembers receivers' names in `~/.airdrop/known.json`, so a receiver that later switches to
 //! Contacts Only (and withholds its name) can still be recognised.
 //!
-//! A receiver's host changed on every AirDrop mode switch in testing, and its Bonjour ID on every
-//! switch to Everyone, but its link-local AWDL address stayed the same for hours, across mode
-//! switches. Records are
-//! matched on any of the three, and learn the new ones each time they match.
+//! As observed, a receiver's host changes on every AirDrop mode switch and its Bonjour ID on
+//! every switch to Everyone, but its link-local AWDL address stays the same for hours, across
+//! mode switches. Records are matched on any of the three, and learn the new ones each time
+//! they match.
 //!
 //! Same file and format as zemse/macos-airdrop's `airdrop`, so names learned by either carry
-//! over. Adapted from it (MIT, LICENSES/macos-airdrop-MIT.txt).
+//! over. Adapted from it (MIT, LICENSES/macos-airdrop-MIT.txt). `labelled` is green's alone:
+//! `airdrop` drops it when it rewrites the file, which turns hand labels into learned names.
 //!
-//! The agent runs for hours while other processes (a second airdrop-tui, `airdrop name`) may
+//! The agent runs for hours while other processes (a second green, `airdrop name`) may
 //! write the file too, so a change is never a blind overwrite: `update` locks the file, reads
 //! it fresh, applies the change, and replaces it atomically through a private temporary file.
-//! The store keeps at most `MAX_DEVICES` records, the most recently seen.
+//! The store keeps every label typed by hand and at most `MAX_DEVICES` learned names, the most
+//! recently seen.
+//!
+//! Matching is not proof: IDs, hosts and link-local addresses are broadcast in the clear, so
+//! any nearby device can claim a remembered name. A name a receiver reports is a claim too,
+//! so it never renames a hand label. Identifiers do move: the record a sighting matches takes
+//! them from every other, labelled ones included, so a device copying another's identifiers
+//! can make a label follow it or slip off. Hence remembered names are shown as unverified.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::Write;
@@ -42,7 +50,7 @@ pub struct Store {
     pub devices: Vec<Device>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +67,10 @@ pub struct Device {
     pub named_at: u64,
     /// When the receiver was last seen (Unix seconds).
     pub seen_at: u64,
+    /// The name was typed by hand: kept against reported names and the cap. Written only
+    /// when set, so learned records stay in `airdrop`'s exact format.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub labelled: bool,
 }
 
 /// A remembered name for a receiver that did not report one.
@@ -68,8 +80,6 @@ pub struct Known {
     pub model: Option<String>,
     /// The identifier that matched: `id`, `host` or `address`.
     pub matched_by: &'static str,
-    /// When the name was learned (Unix seconds).
-    pub named_at: u64,
 }
 
 /// The identifiers a receiver was seen with.
@@ -138,33 +148,31 @@ impl Store {
         }
     }
 
-    /// Records that the receiver seen as `s` is called `name`. `by_name`: with no identifier
-    /// matching, reuse a record of the same name. Right for a label typed by hand (the same
-    /// person, renamed); wrong for names receivers report, where two strangers' phones are
-    /// both called "iPhone".
+    /// Records that the receiver seen as `s` is called `name`. `by_hand`: a label typed by
+    /// the user. With no identifier matching, it reuses a record of the same name (the same
+    /// person, renamed); a reported name does not, since two strangers' phones are both
+    /// called "iPhone", and it leaves a hand-labelled record alone.
     pub fn named(
         &mut self,
         s: &Sighting,
         name: &str,
         model: Option<&str>,
         now: u64,
-        by_name: bool,
+        by_hand: bool,
     ) {
-        let i = match self
-            .find(s)
-            .map(|(i, _)| i)
-            .or_else(|| by_name.then(|| self.devices.iter().position(|d| d.name == name))?)
+        let found = self.find(s).map(|(i, _)| i);
+        if !by_hand && found.is_some_and(|i| self.devices[i].labelled) {
+            return;
+        }
+        let i = match found
+            .or_else(|| by_hand.then(|| self.devices.iter().position(|d| d.name == name))?)
         {
             Some(i) => i,
             None => {
                 self.devices.push(Device {
-                    name: String::new(),
-                    model: None,
-                    ids: Vec::new(),
-                    hosts: Vec::new(),
-                    addresses: Vec::new(),
                     named_at: now,
                     seen_at: now,
+                    ..Device::default()
                 });
                 self.devices.len() - 1
             }
@@ -175,6 +183,7 @@ impl Store {
             d.model = Some(m.to_owned());
         }
         d.named_at = now;
+        d.labelled |= by_hand;
         self.learn(i, s, now);
     }
 
@@ -187,13 +196,12 @@ impl Store {
             name: d.name.clone(),
             model: d.model.clone(),
             matched_by,
-            named_at: d.named_at,
         })
     }
 
-    pub fn path() -> Result<PathBuf, String> {
-        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        Ok(PathBuf::from(home).join(".airdrop").join("known.json"))
+    pub fn path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".airdrop").join("known.json"))
     }
 
     /// The same records apart from when they were seen or named: nothing worth writing.
@@ -211,23 +219,26 @@ impl Store {
         timeless(self) == timeless(other)
     }
 
-    /// Drops the least recently seen records beyond `max`, keeping the others' order.
+    /// Drops the least recently seen learned records beyond `max`, keeping hand labels and
+    /// the others' order.
     fn cap(&mut self, max: usize) {
-        if self.devices.len() <= max {
+        let mut learned: Vec<usize> = (0..self.devices.len())
+            .filter(|&i| !self.devices[i].labelled)
+            .collect();
+        if learned.len() <= max {
             return;
         }
-        let mut order: Vec<usize> = (0..self.devices.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.devices[i].seen_at));
-        let keep: std::collections::HashSet<usize> = order[..max].iter().copied().collect();
+        learned.sort_by_key(|&i| std::cmp::Reverse(self.devices[i].seen_at));
+        let dropped: std::collections::HashSet<usize> = learned[max..].iter().copied().collect();
         let mut i = 0;
         self.devices.retain(|_| {
             i += 1;
-            keep.contains(&(i - 1))
+            !dropped.contains(&(i - 1))
         });
     }
 
     /// Applies `change` to the file's current contents and writes the result, under an
-    /// exclusive lock on `<path>.lock` held by every airdrop-tui. Returns the new store.
+    /// exclusive lock on `<path>.lock` held by every green. Returns the new store.
     pub fn update(path: &Path, change: impl FnOnce(&mut Store)) -> Result<Store, String> {
         let err = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
         if let Some(dir) = path.parent() {
@@ -320,10 +331,7 @@ mod tests {
         let k = s
             .recognise(&seen("6c59f07c44ae", "e1941e4a", "fe80::8c73"), 2)
             .unwrap();
-        assert_eq!(
-            (k.name.as_str(), k.matched_by, k.named_at),
-            ("k’s iPhone", "address", 1)
-        );
+        assert_eq!((k.name.as_str(), k.matched_by), ("k’s iPhone", "address"));
         // The new ID was learned, so it matches even after the address rotates.
         let k = s
             .recognise(&seen("6c59f07c44ae", "x", "fe80::1"), 3)
@@ -387,6 +395,33 @@ mod tests {
         // A label typed by hand does reuse the record of that name.
         s.named(&seen("c", "h3", "fe80::3"), "iPhone", None, 3, true);
         assert_eq!(s.devices.len(), 2);
+    }
+
+    #[test]
+    fn a_broadcast_name_never_replaces_or_evicts_a_hand_label() {
+        let mut s = Store::default();
+        s.named(&seen("mum", "h1", "fe80::1"), "Mum", None, 1, true);
+        // A stranger copies Mum's ID and broadcasts a name of its own.
+        s.named(
+            &seen("mum", "evil", "fe80::66"),
+            "Free iPhone",
+            None,
+            2,
+            false,
+        );
+        assert_eq!(s.devices.len(), 1);
+        assert_eq!(
+            (s.devices[0].name.as_str(), &s.devices[0].hosts[..]),
+            ("Mum", &["h1".to_owned()][..])
+        );
+        // A crowd of strangers pushes out learned names, never the label.
+        for i in 0..10u64 {
+            let who = seen(&format!("s{i}"), &format!("x{i}"), &format!("fe80::{i}a"));
+            s.named(&who, "iPhone", None, 10 + i, false);
+        }
+        s.cap(3);
+        assert_eq!(s.devices.len(), 4);
+        assert_eq!(s.devices[0].name, "Mum");
     }
 
     #[test]

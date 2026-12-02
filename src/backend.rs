@@ -1,8 +1,8 @@
 //! The process contracts with this binary's two other roles (normally this very binary;
-//! `$AIRDROP_TUI_AGENT` in tests).
+//! `$GREEN_AGENT` in tests).
 //!
 //! The agent (`--agent`) runs as long as the TUI: every line it prints on stdout is a
-//! snapshot of the room in the shape of `airdrop list --json --debug`, or `{"error": ...}`;
+//! snapshot of the room (`Room::snapshot`), or `{"error": ...}`;
 //! it reads commands on stdin and exits when stdin closes. A send (`--send ID ITEM...`)
 //! prints one JSON event per line on stderr and its report on stdout, and stops the transfer
 //! when stdin closes. Each is its own process: the private Sharing.framework delivers its
@@ -120,14 +120,21 @@ impl Backend {
         }
     }
 
-    /// `$AIRDROP_TUI_AGENT`, else this very binary.
+    /// `$GREEN_AGENT`, else this very binary.
     pub fn from_env() -> Self {
         Self::new(
-            env::var("AIRDROP_TUI_AGENT")
+            env::var("GREEN_AGENT")
                 .ok()
                 .or_else(|| env::current_exe().ok().map(|p| p.display().to_string()))
-                .unwrap_or_else(|| "airdrop-tui".into()),
+                .unwrap_or_else(|| "green".into()),
         )
+    }
+
+    /// With a shorter `grace`, for tests of sends that ignore `stop`.
+    #[cfg(test)]
+    pub fn with_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
     }
 
     /// Stops a send started by `send`: closing its stdin makes it cancel the transfer, so the
@@ -143,14 +150,17 @@ impl Backend {
             return; // Asked already.
         };
         drop(stdin);
-        let (child, grace) = (Arc::clone(child), self.grace);
-        thread::spawn(move || {
-            thread::sleep(grace);
-            let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(c.try_wait(), Ok(None)) {
-                let _ = c.kill();
-            }
-        });
+        let (child, deadline) = (Arc::clone(child), Instant::now() + self.grace);
+        thread::spawn(move || end_by(&child, deadline));
+    }
+
+    /// For quitting, after `stop`: waits for the sends to end, killing those still running
+    /// after the grace, as no thread of `stop`'s outlives the TUI to do it.
+    pub fn wait_all<'a>(&self, children: impl IntoIterator<Item = &'a Arc<Mutex<Child>>>) {
+        let deadline = Instant::now() + self.grace;
+        for child in children {
+            end_by(child, deadline);
+        }
     }
 
     /// Asks the agent to remember `name` for receiver `id`, which withholds its own. The
@@ -287,6 +297,12 @@ impl Backend {
         let err = child.stderr.take().expect("stderr is piped");
         let child = Arc::new(Mutex::new(child));
         let handle = Arc::clone(&child);
+        // Both pipes drain at once: the report can outgrow the pipe while stderr is open.
+        let report = thread::spawn(move || {
+            let mut report = String::new();
+            let _ = BufReader::new(out).read_to_string(&mut report);
+            report
+        });
         thread::spawn(move || {
             let mut last_text = String::new();
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -301,10 +317,21 @@ impl Backend {
                     None => last_text = line,
                 }
             }
-            let mut report = String::new();
-            let _ = BufReader::new(out).read_to_string(&mut report);
+            let report = report.join().unwrap_or_default();
             // Locked only once both pipes are closed, so a kill from the UI never waits on it.
-            let _ = child.lock().unwrap_or_else(PoisonError::into_inner).wait();
+            let (status, asked) = {
+                let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
+                // Before `wait`, which closes stdin itself.
+                let asked = c.stdin.is_none();
+                (c.wait(), asked)
+            };
+            // Silent and not told to stop: it died (a crash in private code), not canceled.
+            if last_text.is_empty() && !asked {
+                last_text = match status {
+                    Ok(s) => format!("ended without a report ({s})"),
+                    Err(e) => format!("ended without a report ({e})"),
+                };
+            }
             let (outcome, summary) = summary(&report, &last_text);
             let _ = tx.send(Msg::Done {
                 index,
@@ -316,8 +343,27 @@ impl Backend {
     }
 }
 
-/// One stderr line of `send --verbose`: the event name and any byte progress, or `None` for
-/// the human-readable lines mixed in.
+/// Returns once `child` has ended, killed if it still runs at `deadline`.
+fn end_by(child: &Mutex<Child>, deadline: Instant) {
+    loop {
+        {
+            let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
+            match c.try_wait() {
+                Ok(None) if Instant::now() < deadline => {}
+                Ok(None) => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return;
+                }
+                _ => return,
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One stderr line of `green --send`: the event name and any byte progress, or `None` for a
+/// plain error line.
 pub fn parse_event(line: &str) -> Option<(String, Option<Progress>)> {
     let ev: Value = serde_json::from_str(line).ok()?;
     if !ev.is_object() {
@@ -525,7 +571,7 @@ exit 1"#,
         assert!(
             matches!(recv(&rx), Msg::Scan(Err(e)) if e == "discovery stopped: thread main panicked")
         );
-        // Its stdin went with it: a label now says so instead of vanishing into a dead pipe.
+        // Its stdin went with it: a label says so rather than vanish into a dead pipe.
         assert_eq!(
             backend.name("a", "Mum").unwrap_err(),
             "discovery is not running"
@@ -538,10 +584,10 @@ exit 1"#,
     #[test]
     fn a_missing_binary_is_an_error_not_a_panic() {
         let (tx, _rx) = mpsc::channel();
-        let e = Backend::new("/nonexistent/airdrop-tui")
+        let e = Backend::new("/nonexistent/green")
             .send(0, "id", &[], tx)
             .unwrap_err();
-        assert!(e.starts_with("cannot run /nonexistent/airdrop-tui"), "{e}");
+        assert!(e.starts_with("cannot run /nonexistent/green"), "{e}");
     }
 
     #[test]
@@ -595,6 +641,25 @@ echo '{"outcome":"finished","items":["a","b"],"stage":"progress"}'"#,
     }
 
     #[test]
+    fn a_report_bigger_than_the_pipe_still_arrives() {
+        // The sender holds stderr open while it prints its report: read one pipe to its end
+        // before the other, and a report over the pipe buffer (64 KB) blocks both for good.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_backend(
+            tmp.path(),
+            r#"printf '{"outcome":"finished","items":["'
+head -c 200000 /dev/zero | tr '\0' x
+printf '"]}\n'"#,
+        );
+        let (tx, rx) = mpsc::channel();
+        Backend::new(bin).send(0, "abc123", &[], tx).unwrap();
+        assert_eq!(
+            format!("{:?}", recv(&rx)),
+            r#"Done { index: 0, outcome: Sent, summary: "sent 1 item(s)" }"#
+        );
+    }
+
+    #[test]
     fn send_without_report_reports_backend_error() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = fake_backend(tmp.path(), "echo 'error: nothing to send' >&2; exit 1");
@@ -602,6 +667,19 @@ echo '{"outcome":"finished","items":["a","b"],"stage":"progress"}'"#,
         Backend::new(bin).send(0, "id", &[], tx).unwrap();
         assert!(
             matches!(recv(&rx), Msg::Done { outcome: Outcome::Failed, summary, .. } if summary == "error: nothing to send")
+        );
+    }
+
+    #[test]
+    fn a_send_that_dies_silently_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_backend(tmp.path(), "exit 3");
+        let (tx, rx) = mpsc::channel();
+        Backend::new(bin).send(0, "id", &[], tx).unwrap();
+        let done = recv(&rx);
+        assert!(
+            matches!(&done, Msg::Done { outcome: Outcome::Failed, summary, .. } if summary == "ended without a report (exit status: 3)"),
+            "{done:?}"
         );
     }
 

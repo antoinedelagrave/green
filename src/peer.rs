@@ -1,4 +1,7 @@
-//! Receivers as reported by `airdrop list --json`, and what the UI shows about them.
+//! Receivers from the agent's snapshot, and what the UI shows about them.
+//!
+//! The label rules are adapted from zemse/macos-airdrop's `print_peer` (MIT,
+//! LICENSES/macos-airdrop-MIT.txt).
 
 use serde_json::Value;
 
@@ -6,6 +9,9 @@ pub struct Peer {
     /// Bonjour service name; what `send` takes. Changes when the receiver toggles its mode.
     pub id: String,
     pub label: String,
+    /// `label` is a name remembered for it: any nearby device can claim it, so it is shown
+    /// apart from names a receiver reports.
+    pub remembered: bool,
     /// `everyone`, `contacts_only`, or empty when the receiver did not answer.
     pub mode: String,
     /// Network interfaces it was seen on, e.g. `awdl0, en0`.
@@ -29,10 +35,10 @@ pub fn peers(scan: &Value) -> Vec<Peer> {
 impl Peer {
     pub fn from_json(p: &Value) -> Peer {
         let s = |v: &Value| v.as_str().map(str::to_owned);
-        let replied = !p["raw"]["discover"].is_null();
+        let replied = p["replied"] == true;
         let label = match (s(&p["name"]), s(&p["known"]["name"])) {
             (Some(n), _) => n,
-            (None, Some(k)) => format!("{k} (remembered)"),
+            (None, Some(k)) => k,
             // Contacts Only receivers answer but withhold their name.
             (None, None) if replied => "(name hidden: Contacts Only)".into(),
             (None, None) if p["probing"] == true => "(asking...)".into(),
@@ -41,6 +47,7 @@ impl Peer {
         Peer {
             id: s(&p["id"]).unwrap_or_default(),
             label,
+            remembered: p["name"].is_null() && p["known"]["name"].is_string(),
             mode: s(&p["mode"]).unwrap_or_default(),
             interfaces: strs(&p["network"]["interfaces"]),
             replied,
@@ -59,14 +66,7 @@ impl Peer {
 }
 
 fn strs(v: &Value) -> String {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
+    crate::nearby::strings(v).join(", ")
 }
 
 fn info(p: &Value) -> Vec<(&'static str, String)> {
@@ -114,7 +114,7 @@ fn info(p: &Value) -> Vec<(&'static str, String)> {
                 .map(|ms| format!("{ms} ms"))
                 .unwrap_or_default(),
         ),
-        ("features", strs(&p["features"]["known"])),
+        ("features", strs(&p["features"])),
         (
             "video",
             media["video_codecs"]
@@ -143,7 +143,7 @@ fn info(p: &Value) -> Vec<(&'static str, String)> {
                 .as_str()
                 .map(|n| {
                     format!(
-                        "{n}, matched by {}",
+                        "{n}, matched by {} (unverified)",
                         known["matched_by"].as_str().unwrap_or("?")
                     )
                 })
@@ -168,10 +168,10 @@ mod tests {
             "network": {"interfaces": ["awdl0", "en0"], "addresses": ["fe80::1%awdl0"],
                         "responded_via": "fe80::1%awdl0", "host": "x.local", "port": 8770,
                         "response_ms": 120},
-            "features": {"known": ["url", "mixed_types"]},
+            "features": ["url", "mixed_types"],
             "media": {"video_codecs": [{"name": "HEVC"}, {"name": "ProRes 422"}], "hdr": true,
                       "dolby_vision": ["05"], "image_formats": ["heic"]},
-            "raw": {"discover": {}}
+            "replied": true
         })
     }
 
@@ -179,22 +179,21 @@ mod tests {
     fn labels_cover_every_reply_state() {
         let label = |v: Value| Peer::from_json(&v).label;
         assert_eq!(label(rich()), "Fake iPhone");
+        assert!(!Peer::from_json(&rich()).remembered);
+        let old = Peer::from_json(&json!({"known": {"name": "Old iPad"}, "replied": false}));
+        assert_eq!((old.label.as_str(), old.remembered), ("Old iPad", true));
         assert_eq!(
-            label(json!({"known": {"name": "Old iPad"}, "raw": {"discover": null}})),
-            "Old iPad (remembered)"
-        );
-        assert_eq!(
-            label(json!({"raw": {"discover": {}}})),
+            label(json!({"replied": true})),
             "(name hidden: Contacts Only)"
         );
-        assert_eq!(label(json!({"raw": {"discover": null}})), "(no reply)");
+        assert_eq!(label(json!({"replied": false})), "(no reply)");
         assert_eq!(label(json!({"probing": true})), "(asking...)");
     }
 
     #[test]
     fn replied_follows_discover_answer() {
         assert!(Peer::from_json(&rich()).replied);
-        assert!(!Peer::from_json(&json!({"raw": {"discover": null}})).replied);
+        assert!(!Peer::from_json(&json!({"replied": false})).replied);
     }
 
     #[test]
@@ -234,7 +233,7 @@ mod tests {
         );
         let keys: Vec<_> = bare.info.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, ["id", "known", "error"]);
-        assert_eq!(bare.info[1].1, "Pad, matched by address");
+        assert_eq!(bare.info[1].1, "Pad, matched by address (unverified)");
     }
 
     #[test]

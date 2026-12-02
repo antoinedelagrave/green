@@ -20,15 +20,17 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stands in for this binary's other roles, the agent (`--agent`) and sends, so the tests never touch
 /// AirDrop. The agent prints one snapshot and lives until the TUI closes its stdin; no
-/// `exec`, so the shell keeps stdout open (a closed stdout means a dead agent).
+/// `exec`, so the shell keeps stdout open (a closed stdout means a dead agent). A send
+/// reports success, or, while a file `hold` sits beside the script, waits to be stopped.
 const FAKE_BACKEND: &str = r#"#!/bin/sh
 if [ "$1" = --agent ]; then
-  echo '{"peers":[{"id":"aaaa00000001","name":"Fake iPhone","mode":"everyone","raw":{"discover":{}}}]}'
+  echo '{"peers":[{"id":"aaaa00000001","name":"Fake iPhone","mode":"everyone","replied":true}]}'
   cat > /dev/null
   exit 0
 fi
 echo "$@" > "$(dirname "$0")/args"
 echo '{"code":11,"data":{},"event":"connecting"}' >&2
+if [ -e "$(dirname "$0")/hold" ]; then read _; exit 0; fi
 echo '{"outcome":"finished","items":["a","b"],"stage":"progress"}'
 "#;
 
@@ -44,7 +46,7 @@ struct Tui {
 
 impl Tui {
     fn start(dir: &Path, args: &[&str]) -> Tui {
-        let backend = dir.join("fake-airdrop");
+        let backend = dir.join("fake-backend");
         fs::write(&backend, FAKE_BACKEND).unwrap();
         fs::set_permissions(&backend, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -55,10 +57,12 @@ impl Tui {
             pixel_height: 0,
         };
         let pair = native_pty_system().openpty(size).unwrap();
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_airdrop-tui"));
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_green"));
         cmd.args(args);
         cmd.cwd(dir);
-        cmd.env("AIRDROP_TUI_AGENT", &backend);
+        cmd.env("GREEN_AGENT", &backend);
+        // Zips go here, where a test can see what is left.
+        cmd.env("TMPDIR", dir);
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 
@@ -128,7 +132,7 @@ fn scan_mark_paste_send_quit() {
 
     let mut tui = Tui::start(&dir, &["note.txt"]);
     tui.wait_for("> [ ] Fake iPhone");
-    assert!(tui.contents().contains("Items (1)"));
+    assert!(tui.contents().contains("Items to send (1)"));
 
     tui.send(" ");
     tui.wait_for("1 marked");
@@ -140,7 +144,7 @@ fn scan_mark_paste_send_quit() {
         .to_string()
         .replace(' ', "\\ ");
     tui.send(&format!("\x1b[200~{dropped}\x1b[201~"));
-    tui.wait_for("Items (2)");
+    tui.wait_for("Items to send (2)");
 
     tui.send("\r");
     tui.wait_for("sent 2 item(s)");
@@ -176,11 +180,72 @@ fn file_browser_picks_a_file() {
     tui.wait_for("Fake iPhone");
     tui.send("f");
     tui.wait_for("docs/");
-    // .., docs/, fake-airdrop: down to docs, open it, down to the file, pick it.
+    // .., docs/, fake-backend: down to docs, open it, down to the file, pick it.
     tui.send("j\rj ");
     tui.wait_for("[x] report.pdf");
     tui.send("\x1b");
-    tui.wait_for("Items (1)");
+    tui.wait_for("Items to send (1)");
     tui.send("\x03");
     assert!(tui.wait_exit(), "ctrl-c must quit cleanly");
+}
+
+#[test]
+fn a_hangup_still_stops_the_sends_and_deletes_the_zip() {
+    // Closing the window sends SIGHUP (a logout, SIGTERM). Killed by it, green would leave the
+    // zip, a copy of the files, in $TMPDIR, and the terminal raw.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    fs::write(dir.join("note.txt"), "hi").unwrap();
+    fs::write(dir.join("hold"), "").unwrap();
+    let zips = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("green-"))
+            .count()
+    };
+
+    let mut tui = Tui::start(&dir, &["note.txt"]);
+    tui.wait_for("> [ ] Fake iPhone");
+    tui.send(" ");
+    tui.wait_for("1 marked");
+    tui.send("z");
+    tui.wait_for("zip name");
+    tui.send("\r");
+    tui.wait_for("zipped as note.zip");
+    tui.send("\r");
+    tui.wait_for("connecting...");
+    assert_eq!(zips(), 1, "the batch's zip folder");
+
+    let pid = tui.child.process_id().unwrap().to_string();
+    let hup = std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status();
+    assert!(hup.unwrap().success());
+    assert!(tui.wait_exit(), "a hangup must end green cleanly");
+    assert_eq!(zips(), 0, "zip left behind");
+    assert!(
+        !tui.screen.lock().unwrap().screen().alternate_screen(),
+        "terminal not restored"
+    );
+}
+
+#[test]
+fn help_version_and_unknown_options_answer_without_a_terminal() {
+    let run = |arg: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_green"))
+            .arg(arg)
+            .output()
+            .unwrap()
+    };
+    let version = run("--version");
+    assert!(version.status.success());
+    let expected = format!("green {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&version.stdout), expected);
+    let help = run("-h");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: green [FILE|URL]..."));
+    let unknown = run("--nope");
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option --nope"));
 }

@@ -1,0 +1,50 @@
+name: ci
+
+# The gate for main: the ruleset requires "rustfmt" and "clippy + test" (the job names below).
+# fmt first as a cheap gate, then clippy and test in ONE job so the dependencies compile once.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # file:line in test backtraces without full debuginfo: faster builds, smaller caches.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  fmt:
+    name: rustfmt
+    # Formatting needs no macOS frameworks, and Linux minutes are cheaper.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy-test:
+    name: clippy + test
+    needs: [fmt]
+    # macOS only: the crate links CoreBluetooth and CoreFoundation.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # Saved on main pushes only, so every PR restores main's cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: rustup component add clippy
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      # The rust-version Cargo.toml promises: checked here, or nothing does.
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 check --all-targets --locked
