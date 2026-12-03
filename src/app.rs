@@ -2,12 +2,12 @@
 //! `Msg`s, so nothing here needs a lock except the child process handles.
 
 use std::collections::HashSet;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use std::{env, fs};
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -15,12 +15,18 @@ use ratatui::widgets::ListState;
 use crate::archive;
 use crate::backend::{Backend, Msg, Outcome, Progress};
 use crate::browser::Browser;
-use crate::input::{resolve, split_words};
+use crate::input::{is_url, resolve, split_words};
 use crate::nearby::{self, Device};
 use crate::peer::{self, Peer};
 
+/// Said in the middle of the receivers box, until the list reaches it.
 pub const START_HINT: &str =
     "receivers must be awake, nearby, and set to Everyone (or have you as a contact)";
+/// How long the transfer window stays up once the batch is over, to show how it ended.
+pub const HOLD: Duration = Duration::from_secs(2);
+/// How long a status message stays at least; a long one stays its reading time.
+const BRIEF: Duration = Duration::from_secs(2);
+const READ_CHARS_PER_SEC: u64 = 15;
 pub const CODE_HINT: &str =
     "macOS may ask for an AirDrop code: type the one shown on their device (3 wrong codes fail it)";
 
@@ -31,6 +37,8 @@ pub enum Prompt {
     Zip,
     /// A name to remember for the highlighted receiver.
     Label,
+    /// A URL to queue, typed or pasted.
+    Url,
 }
 
 /// What the left pane lists.
@@ -39,14 +47,6 @@ pub enum View {
     Receivers,
     /// Apple devices heard over Bluetooth; nothing to send to.
     Nearby,
-}
-
-/// The pane of the Receivers view that takes `j`/`k`; `←`/`→` move between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Focus {
-    Receivers,
-    Details,
-    Items,
 }
 
 /// The stage of a running transfer, as the animation draws it.
@@ -115,14 +115,14 @@ pub struct App {
     /// Receiver IDs; an ID that changes between scans drops its mark.
     pub marked: HashSet<String>,
     pub view: View,
-    pub focus: Focus,
-    /// Lines the details pane is scrolled down by.
+    /// Lines the details pane is scrolled down by (`J`/`K`).
     pub details_scroll: u16,
     /// Strongest signal first.
     pub nearby: Vec<Device>,
     /// Index into `visible_nearby()`.
     pub nearby_state: ListState,
     pub label_buf: String,
+    pub url_buf: String,
     /// The receiver a label is being typed for.
     label_for: Option<String>,
     /// `X` was pressed once; the next `X` clears the payload.
@@ -133,16 +133,23 @@ pub struct App {
     browse_dir: PathBuf,
     /// Absolute paths or URLs, in the order added.
     pub items: Vec<String>,
-    pub items_state: ListState,
     pub status: String,
     /// The status line reports a problem rather than a hint.
     pub status_warn: bool,
+    /// When a brief message leaves the status line.
+    status_until: Option<Instant>,
     pub transfers: Vec<Transfer>,
     /// Zip the payload's files and folders into `<name>.zip` before sending (`z`).
     pub zip_name: Option<String>,
     pub zip_buf: String,
     /// The current batch's zip job.
     pub pack: Option<Pack>,
+    /// The transfer window's title, set when a batch starts.
+    pub batch: String,
+    /// The batch's receivers, known before its zip is done: the window is sized for them once.
+    pub receivers: Vec<String>,
+    /// When the last batch ended: its window stays up for `HOLD` after.
+    pub ended: Option<Instant>,
     pending: Option<Pending>,
     /// Where the current batch's zip lives; removed once the batch is over.
     scratch: Option<PathBuf>,
@@ -164,11 +171,11 @@ impl App {
             ble_error: None,
             marked: HashSet::new(),
             view: View::Receivers,
-            focus: Focus::Receivers,
             details_scroll: 0,
             nearby: Vec::new(),
             nearby_state: ListState::default(),
             label_buf: String::new(),
+            url_buf: String::new(),
             label_for: None,
             clear_armed: false,
             filter: String::new(),
@@ -176,13 +183,16 @@ impl App {
             browser: None,
             browse_dir,
             items: Vec::new(),
-            items_state: ListState::default(),
-            status: START_HINT.into(),
+            status: String::new(),
             status_warn: false,
+            status_until: None,
             transfers: Vec::new(),
             zip_name: None,
             zip_buf: String::new(),
             pack: None,
+            batch: String::new(),
+            receivers: Vec::new(),
+            ended: None,
             pending: None,
             scratch: None,
             tools: archive::Tools::default(),
@@ -205,12 +215,35 @@ impl App {
         }
     }
 
+    /// Status messages answer a key or an event, and leave once read.
     fn note(&mut self, text: impl Into<String>) {
-        (self.status, self.status_warn) = (text.into(), false);
+        self.say(text.into(), false);
     }
 
     fn warn(&mut self, text: impl Into<String>) {
-        (self.status, self.status_warn) = (text.into(), true);
+        self.say(text.into(), true);
+    }
+
+    fn say(&mut self, text: String, warn: bool) {
+        // Whatever replaces "press X again" takes the question off the screen.
+        self.clear_armed = false;
+        let read = Duration::from_secs(text.chars().count() as u64) / READ_CHARS_PER_SEC as u32;
+        self.status_until = Some(Instant::now() + read.max(BRIEF));
+        (self.status, self.status_warn) = (text, warn);
+    }
+
+    /// A note that stays until the next message: for the whole time it applies.
+    fn pin(&mut self, text: impl Into<String>) {
+        self.note(text);
+        self.status_until = None;
+    }
+
+    /// What the status line shows now: empty once a brief message has had its time.
+    pub fn shown_status(&self) -> &str {
+        match self.status_until {
+            Some(t) if Instant::now() >= t => "",
+            _ => &self.status,
+        }
     }
 
     /// Swaps the zip tools, for tests of slow or failing zipping.
@@ -225,6 +258,11 @@ impl App {
             || self.pack.as_ref().is_some_and(Pack::running)
     }
 
+    /// The transfer window is up: the batch runs, or ended less than `HOLD` ago.
+    pub fn sending(&self) -> bool {
+        self.busy() || self.ended.is_some_and(|t| t.elapsed() < HOLD)
+    }
+
     /// The queued files and folders, the part of the payload a zip can hold (URLs cannot).
     pub fn paths(&self) -> Vec<&Path> {
         self.items
@@ -237,41 +275,7 @@ impl App {
     /// Deletes the current batch's zip. Called when the batch ends and on quit.
     pub fn cleanup(&mut self) {
         if let Some(dir) = self.scratch.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-
-    /// Receivers, Details and Items, left to right; no wrapping around.
-    fn move_focus(&mut self, right: bool) {
-        self.focus = match (self.focus, right) {
-            (Focus::Receivers, true) | (Focus::Items, false) => Focus::Details,
-            (Focus::Details, true) | (Focus::Items, true) => Focus::Items,
-            (Focus::Details, false) | (Focus::Receivers, false) => Focus::Receivers,
-        };
-        if self.focus == Focus::Items && self.items_state.selected().is_none() {
-            self.items_state.select_first();
-        }
-    }
-
-    /// `j`/`k` in the focused pane.
-    fn scroll(&mut self, down: bool) {
-        match (self.focus, down) {
-            (Focus::Receivers, _) => {
-                match down {
-                    true => self.peer_state.select_next(),
-                    false => self.peer_state.select_previous(),
-                }
-                self.details_scroll = 0;
-            }
-            (Focus::Details, true) => {
-                let last = self
-                    .selected()
-                    .map_or(0, |p| p.info.len().saturating_sub(1));
-                self.details_scroll = (self.details_scroll + 1).min(last as u16);
-            }
-            (Focus::Details, false) => self.details_scroll = self.details_scroll.saturating_sub(1),
-            (Focus::Items, true) => self.items_state.select_next(),
-            (Focus::Items, false) => self.items_state.select_previous(),
+            archive::discard(&dir);
         }
     }
 
@@ -328,6 +332,37 @@ impl App {
     }
 
     pub fn on_msg(&mut self, m: Msg) {
+        let was_busy = self.busy();
+        self.handle(m);
+        if was_busy && !self.busy() {
+            self.batch_over();
+        }
+    }
+
+    /// Starts the window's hold and leaves each receiver's outcome in the status line, which
+    /// outlives the window. A batch without sends (the zip failed) already said why.
+    fn batch_over(&mut self) {
+        self.ended = Some(Instant::now());
+        if self.transfers.is_empty() {
+            return;
+        }
+        let verdict = self
+            .transfers
+            .iter()
+            .map(|t| format!("{}: {}", t.name, t.state))
+            .collect::<Vec<_>>()
+            .join("; ");
+        match self
+            .transfers
+            .iter()
+            .all(|t| t.outcome == Some(Outcome::Sent))
+        {
+            true => self.note(verdict),
+            false => self.warn(verdict),
+        }
+    }
+
+    fn handle(&mut self, m: Msg) {
         match m {
             Msg::Scan(Ok(scan)) => {
                 let keep = self.selected_id();
@@ -437,6 +472,27 @@ impl App {
                 false => "the marked receivers are gone",
             });
         }
+        let what = match (
+            &self.zip_name,
+            self.paths().is_empty(),
+            self.items.as_slice(),
+        ) {
+            (Some(name), false, all) if all.len() > self.paths().len() => {
+                format!("{name}.zip and {} URL(s)", all.len() - self.paths().len())
+            }
+            (Some(name), false, _) => format!("{name}.zip"),
+            (_, _, [one]) if one.starts_with('/') => {
+                one.rsplit('/').next().unwrap_or(one).to_owned()
+            }
+            (_, _, [url]) => url.clone(),
+            (_, _, all) => format!("{} items", all.len()),
+        };
+        let who = match targets.as_slice() {
+            [(_, name)] => name.clone(),
+            all => format!("{} receivers", all.len()),
+        };
+        self.batch = format!(" Sending {what} to {who} ");
+        self.receivers = targets.iter().map(|(_, name)| name.clone()).collect();
         let paths = self.paths();
         let (Some(name), false) = (self.zip_name.clone(), paths.is_empty()) else {
             let items = self.items.clone();
@@ -482,7 +538,8 @@ impl App {
 
     /// Starts one send per receiver, in parallel.
     fn launch(&mut self, targets: Vec<(String, String)>, items: &[String]) {
-        self.note(CODE_HINT);
+        // macOS may ask for the code at any time while the sends run.
+        self.pin(CODE_HINT);
         for (id, name) in targets {
             let index = self.transfers.len();
             match self.backend.send(index, &id, items, self.tx.clone()) {
@@ -516,30 +573,26 @@ impl App {
             Prompt::Filter => &mut self.filter,
             Prompt::Zip => &mut self.zip_buf,
             Prompt::Label => &mut self.label_buf,
+            Prompt::Url => &mut self.url_buf,
         }
     }
 
-    /// `X` twice: empties the queue, turns zipping off, and drops finished transfer rows.
+    /// `X` twice: empties the queue and turns zipping off.
     fn clear_payload(&mut self, armed: bool) {
-        let rows = !self.busy() && (!self.transfers.is_empty() || self.pack.is_some());
-        if self.items.is_empty() && self.zip_name.is_none() && !rows {
+        if self.items.is_empty() && self.zip_name.is_none() {
             return self.note("nothing to clear");
         }
-        if !armed {
-            self.clear_armed = true;
-            return self.warn(format!(
+        // Armed only while its question is on screen: replaced or faded, X asks again.
+        if !armed || self.shown_status().is_empty() {
+            self.warn(format!(
                 "press X again to clear the {} queued item(s) and start over",
                 self.items.len()
             ));
+            self.clear_armed = true;
+            return;
         }
         self.items.clear();
         self.zip_name = None;
-        // Running transfers keep their rows (and c still cancels them); they no longer
-        // depend on the queue.
-        if !self.busy() {
-            self.transfers.clear();
-            self.pack = None;
-        }
         self.note("payload cleared: pick new files with f, or drop them here");
     }
 
@@ -583,10 +636,39 @@ impl App {
         }
     }
 
+    /// A bad URL keeps the prompt open, with the reason in the status line.
+    fn finish_url(&mut self) {
+        let url = self.url_buf.trim().to_owned();
+        if url.is_empty() {
+            return self.warn("type a URL, like https://example.com");
+        }
+        if !is_url(&url) || url.contains(char::is_whitespace) {
+            return self.warn(format!(
+                "{url}: not a URL, it needs a scheme (https://...) and no spaces"
+            ));
+        }
+        self.prompt = None;
+        self.url_buf.clear();
+        self.add_items([url]);
+    }
+
     pub fn key(&mut self, k: KeyEvent) {
         let armed = std::mem::take(&mut self.clear_armed);
+        // Any key closes an ended batch's window early.
+        let held = !self.busy() && self.ended.take().is_some_and(|t| t.elapsed() < HOLD);
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             self.quit = true;
+        } else if self.busy() {
+            // The transfer window is modal: the screen behind is dimmed, and a send in
+            // flight must not see its queue change under it.
+            match k.code {
+                KeyCode::Char('c') => self.cancel(),
+                KeyCode::Char('q') => self.quit = true,
+                _ => {}
+            }
+        } else if held && k.code != KeyCode::Char('q') {
+            // The window looks like a dialog: the key that closes it does nothing else, or an
+            // enter meant as "ok" sends the whole batch again.
         } else if self.prompt.is_none() && k.code == KeyCode::Char('X') {
             self.clear_payload(armed);
         } else if self.browser.is_some() {
@@ -608,7 +690,6 @@ impl App {
                         "Bluetooth sightings cannot be sent to or named; tab back to Receivers",
                     );
                 }
-                KeyCode::Left | KeyCode::Right => return,
                 _ => {}
             }
         }
@@ -621,9 +702,21 @@ impl App {
             }
             KeyCode::Char('n') => self.start_label(),
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Left | KeyCode::Right => self.move_focus(k.code == KeyCode::Right),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll(true),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll(false),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.peer_state.select_next();
+                self.details_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.peer_state.select_previous();
+                self.details_scroll = 0;
+            }
+            KeyCode::Char('J') => {
+                let last = self
+                    .selected()
+                    .map_or(0, |p| p.info.len().saturating_sub(1));
+                self.details_scroll = (self.details_scroll + 1).min(last as u16);
+            }
+            KeyCode::Char('K') => self.details_scroll = self.details_scroll.saturating_sub(1),
             KeyCode::Char(' ') => {
                 if let Some(id) = self.selected_id()
                     && !self.marked.remove(&id)
@@ -633,6 +726,7 @@ impl App {
             }
             KeyCode::Char('/') => self.prompt = Some(Prompt::Filter),
             KeyCode::Char('f') => self.browser = Some(Browser::open(self.browse_dir.clone())),
+            KeyCode::Char('u') => self.prompt = Some(Prompt::Url),
             KeyCode::Char('x') => {
                 self.items.pop();
             }
@@ -645,7 +739,6 @@ impl App {
                 self.prompt = Some(Prompt::Zip);
             }
             KeyCode::Enter => self.start_send(),
-            KeyCode::Char('c') => self.cancel(),
             KeyCode::Esc => {
                 let (keep, keep_device) = (self.selected_id(), self.selected_device_id());
                 self.filter.clear();
@@ -676,6 +769,7 @@ impl App {
                     Err(e) => self.warn(e),
                 },
                 Prompt::Label => self.finish_label(),
+                Prompt::Url => self.finish_url(),
             },
             KeyCode::Esc => {
                 self.prompt = None;
@@ -731,6 +825,11 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        // Like the keys, a drop waits for the transfer window: queued unseen behind it, and
+        // its errors would replace the AirDrop code hint.
+        if self.busy() {
+            return;
+        }
         match self.prompt {
             Some(p) => self.buf(p).push_str(text),
             None => self.add_items(split_words(text)),
@@ -896,39 +995,6 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     }
 
     #[test]
-    fn arrows_move_focus_and_j_k_follow_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _rx) = app(tmp.path(), "");
-        app.on_msg(scan(&[("a", "Alice"), ("b", "Bob")]));
-        let files = (0..3).map(|i| {
-            let f = tmp.path().join(format!("f{i}"));
-            fs::write(&f, "x").unwrap();
-            f.display().to_string()
-        });
-        app.add_items(files.collect::<Vec<_>>());
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.focus, Focus::Receivers, "no wrapping around");
-        press(&mut app, KeyCode::Right);
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!((app.focus, app.details_scroll), (Focus::Details, 1));
-        press(&mut app, KeyCode::Right);
-        press(&mut app, KeyCode::Char('j'));
-        press(&mut app, KeyCode::Right);
-        assert_eq!(
-            (app.focus, app.items_state.selected()),
-            (Focus::Items, Some(1))
-        );
-        assert_eq!(selected_name(&app), Some("Alice"), "the receiver stays put");
-        press(&mut app, KeyCode::Left);
-        press(&mut app, KeyCode::Left);
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!(
-            (app.focus, selected_name(&app), app.details_scroll),
-            (Focus::Receivers, Some("Bob"), 0)
-        );
-    }
-
-    #[test]
     fn paste_adds_dropped_files_once() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app(tmp.path(), "");
@@ -1023,6 +1089,10 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         app.on_msg(scan(&[("a", "Alice"), ("b", "Bob")]));
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.status.as_str(), app.status_warn), (CODE_HINT, false));
+        assert!(
+            app.status_until.is_none(),
+            "the code hint stays while the sends run"
+        );
         finish(&mut app, &rx, 1);
         assert_eq!(app.transfers[0].name, "Bob");
         assert_eq!(app.transfers[0].state, "sent 1 item(s)");
@@ -1069,7 +1139,6 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         app.on_msg(recv(&rx));
         assert_eq!(app.transfers[0].state, "connecting...");
         press(&mut app, KeyCode::Enter);
-        assert!(app.status.starts_with("transfers still running"));
         assert_eq!(app.transfers.len(), 1);
         press(&mut app, KeyCode::Char('c'));
         finish(&mut app, &rx, 1);
@@ -1230,6 +1299,7 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         zip_as(&mut app, "Trip.zip");
         press(&mut app, KeyCode::Enter);
         assert!(app.transfers.is_empty() && app.busy());
+        assert_eq!(app.batch, " Sending Trip.zip and 1 URL(s) to Alice ");
 
         finish(&mut app, &rx, 1);
         let pack = app.pack.as_ref().unwrap();
@@ -1333,8 +1403,10 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         app.add_items([docs(tmp.path())]);
         zip_as(&mut app, "Trip");
         press(&mut app, KeyCode::Enter);
+        // A second send while zipping changes nothing.
         press(&mut app, KeyCode::Enter);
-        assert!(app.status.starts_with("transfers still running"));
+        assert!(app.status.starts_with("zipping 1 item(s) into Trip.zip"));
+        assert!(app.busy() && app.transfers.is_empty());
         press(&mut app, KeyCode::Char('c'));
         app.on_msg(recv(&rx));
         assert_eq!(app.status, "canceled while zipping; nothing was sent");
@@ -1405,6 +1477,31 @@ echo '{"outcome":"finished","items":["a"]}'"#;
     }
 
     #[test]
+    fn u_queues_a_typed_url_and_refuses_what_is_not_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = app(tmp.path(), "");
+        press(&mut app, KeyCode::Char('u'));
+        type_str(&mut app, "example.com");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.prompt, Some(Prompt::Url), "kept open to fix it");
+        assert!(app.status_warn && app.status.contains("not a URL"));
+        assert!(app.items.is_empty());
+        app.url_buf = "https://example.com/a b".into();
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.items.is_empty(),
+            "spaces split a paste; typed, they are a mistake"
+        );
+        app.url_buf.clear();
+        // Pasted into the prompt, as a copied link would be.
+        app.paste("https://example.com/x_y");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.prompt, None);
+        assert_eq!(app.items, ["https://example.com/x_y"]);
+        assert!(app.url_buf.is_empty());
+    }
+
+    #[test]
     fn x_twice_clears_the_payload_and_zipping() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_OK);
@@ -1413,6 +1510,8 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
         finish(&mut app, &rx, 1);
+        // Closes the batch's window.
+        press(&mut app, KeyCode::Esc);
         app.add_items([docs(tmp.path())]);
         zip_as(&mut app, "Trip");
 
@@ -1420,14 +1519,35 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         assert_eq!(app.items.len(), 2, "one X only asks");
         assert!(app.status_warn && app.status.starts_with("press X again"));
         press(&mut app, KeyCode::Char('X'));
-        assert!(app.items.is_empty() && app.zip_name.is_none() && app.transfers.is_empty());
+        assert!(app.items.is_empty() && app.zip_name.is_none());
         assert!(app.status.starts_with("payload cleared"));
         press(&mut app, KeyCode::Char('X'));
-        assert_eq!(app.status, "nothing to clear");
+        assert_eq!(app.shown_status(), "nothing to clear");
+        // Every message goes on its own: a couple of seconds, a long one its reading time.
+        let left = |app: &App| app.status_until.unwrap() - Instant::now();
+        assert!(left(&app) <= BRIEF && left(&app) > BRIEF - Duration::from_millis(500));
+        app.status_until = Some(Instant::now());
+        assert_eq!(app.shown_status(), "");
+        app.add_items(["https://example.com".to_owned()]);
+        app.marked.clear();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.status.starts_with("no receiver marked"));
+        assert!(
+            left(&app) > BRIEF,
+            "{:?} to read {:?}",
+            left(&app),
+            app.status
+        );
+        // A clear asked so long ago that the question is gone asks again.
+        press(&mut app, KeyCode::Char('X'));
+        app.status_until = Some(Instant::now());
+        press(&mut app, KeyCode::Char('X'));
+        assert_eq!(app.items.len(), 1);
+        assert!(app.shown_status().starts_with("press X again"));
     }
 
     #[test]
-    fn another_key_between_the_two_x_disarms_the_clear() {
+    fn another_key_or_message_between_the_two_x_disarms_the_clear() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app(tmp.path(), "");
         app.add_items(["https://example.com".to_owned()]);
@@ -1436,28 +1556,44 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         press(&mut app, KeyCode::Char('X'));
         assert_eq!(app.items.len(), 1);
         assert!(app.status.starts_with("press X again"));
+        // A message took the question's place: the second X no longer answers it.
+        app.on_msg(Msg::Scan(Ok(
+            json!({"peers": [], "store_error": "disk full"}),
+        )));
+        press(&mut app, KeyCode::Char('X'));
+        assert_eq!(app.items.len(), 1);
+        assert!(app.status.starts_with("press X again"));
     }
 
     #[test]
-    fn clearing_mid_send_keeps_the_running_rows() {
+    fn a_running_batch_takes_only_c_and_q() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, rx) = app(tmp.path(), SEND_UNTIL_STOPPED);
         app.on_msg(scan(&[("a", "Alice")]));
         press(&mut app, KeyCode::Char(' '));
         app.add_items(["https://example.com".to_owned()]);
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('X'));
-        press(&mut app, KeyCode::Char('X'));
-        assert!(app.items.is_empty());
-        assert_eq!(
-            app.transfers.len(),
-            1,
-            "c must still reach the running send"
-        );
-        assert!(app.busy());
+        for c in "XXjfzn/ ".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.items.len(), 1);
+        assert!(app.browser.is_none() && app.prompt.is_none() && app.zip_name.is_none());
+        assert!(app.marked.contains("a"));
+        assert_eq!(app.transfers.len(), 1);
+        assert!(app.busy() && app.sending());
+        // A drop waits too.
+        app.paste("https://example.org");
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.status, CODE_HINT);
         press(&mut app, KeyCode::Char('c'));
         finish(&mut app, &rx, 1);
-        assert!(!app.busy());
+        // Over: its window holds to show the outcome, and any key closes it early, only
+        // that: an enter meant as "ok" must not send it all again.
+        assert!(!app.busy() && app.sending());
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.sending() && !app.busy());
+        assert!(app.transfers.len() == 1 && app.transfers[0].outcome.is_some());
     }
 
     #[test]

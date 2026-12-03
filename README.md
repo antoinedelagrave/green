@@ -8,7 +8,7 @@ with a custom name.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif">
-  <img alt="green finds the receivers nearby, picks two items in its file browser and sends them to three receivers" src="assets/demo-light.gif">
+  <img alt="green finds the receivers nearby, picks two items in its file browser, adds a link with u and sends all three to three receivers" src="assets/demo-light.gif">
 </picture>
 
 ## Install
@@ -28,16 +28,18 @@ One binary, nothing else. The first start asks Bluetooth access for your termina
 green
 ```
 
-Here are listed available actions and commands within the TUI. For instance, drop files on the terminal window, or pick them with `f`. Mark receivers with `space` and
+Here are listed available actions and commands within the TUI. For instance, drop files on the terminal window, pick them with `f`, or type a URL with `u`. Mark receivers with `space` and
 press `enter` to send files and folders.
 
 | Key | Receivers | File browser (`f`) |
 | --- | --- | --- |
-| j / k | move in the focused pane | move |
-| <- / -> | focus receivers, details or items | parent / open folder |
+| j / k | move between receivers | move |
+| J / K | scroll the details | |
+| <- / -> | | parent / open folder |
 | space | mark a receiver | pick a file or folder |
 | enter | send | open or pick |
 | / | filter receivers | |
+| u | add a URL to send (typed or pasted) | |
 | tab | Nearby Apple devices heard over Bluetooth | |
 | n | label a receiver that hides its name | |
 | z | zip everything into one file for sending | |

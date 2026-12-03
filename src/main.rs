@@ -41,7 +41,7 @@ use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
-use signal_hook::consts::signal::{SIGHUP, SIGTERM};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
 use app::App;
 use backend::{Backend, Msg};
@@ -56,7 +56,7 @@ files, folders and URLs to one or several receivers, without the AirDrop sheet.
 Usage: green [FILE|URL]...
 
 Opens the interface, with the given files, folders and URLs queued to send.
-The keys are listed at the bottom of the screen.
+Each box lists its keys in its bottom border.
 
 Options:
   -h, --help     Print this help
@@ -98,8 +98,10 @@ fn main() -> io::Result<()> {
     // Closing the window (SIGHUP) or a logout (SIGTERM) would kill green on the spot, and
     // `App`'s drop with it: transfers left running, zips left in $TMPDIR. A flag ends the loop
     // instead. A handler, not SIG_IGN: an ignored signal stays ignored in the children.
+    // SIGINT too: once the terminal is restored, while the drop still stops the sends, ^C is
+    // a signal again, and killed there green leaves the zip behind.
     let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGTERM] {
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
     backend.spawn_agent(tx);

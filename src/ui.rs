@@ -10,11 +10,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+};
 
 use std::path::Path;
 
-use crate::app::{App, Focus, Link, Pack, Prompt, Transfer, View};
+use crate::app::{App, Link, Pack, Prompt, START_HINT, Transfer, View};
 use crate::backend::Outcome;
 use crate::nearby::Device;
 
@@ -29,54 +31,55 @@ const BAD: Color = Color::Red;
 /// Folders, as `ls` shows them.
 const FOLDER: Color = Color::Blue;
 
-const HELP: &[(&str, &str)] = &[
+// Each box lists the keys that act on it in its bottom border, in order of importance: a
+// box too narrow for all of them shows the first ones. `c` is listed by the transfer window,
+// the only place it does something.
+const RECEIVERS_KEYS: &[(&str, &str)] = &[
     ("j/k", "move"),
     ("space", "mark"),
     ("/", "filter"),
     ("tab", "nearby"),
-    ("←/→", "focus"),
     ("n", "label"),
-    ("f", "files"),
-    ("x/X", "remove/clear"),
-    ("z", "zip"),
-    ("enter", "send"),
-    ("c", "cancel"),
     ("q", "quit"),
 ];
-const NEARBY_HELP: &[(&str, &str)] = &[
+const ITEMS_KEYS: &[(&str, &str)] = &[
+    ("f", "files"),
+    ("u", "url"),
+    ("z", "zip"),
+    ("enter", "send"),
+    ("x/X", "remove/clear"),
+];
+const NEARBY_KEYS: &[(&str, &str)] = &[
     ("j/k", "move"),
     ("/", "filter"),
     ("tab", "receivers"),
-    ("f", "files"),
-    ("X", "clear"),
-    ("c", "cancel"),
     ("q", "quit"),
 ];
-const BROWSER_HELP: &[(&str, &str)] = &[
+const NEARBY_ITEMS_KEYS: &[(&str, &str)] = &[("f", "files"), ("u", "url"), ("X", "clear")];
+const DETAILS_KEYS: &[(&str, &str)] = &[("J/K", "scroll")];
+const BROWSER_KEYS: &[(&str, &str)] = &[
     ("j/k", "move"),
     ("←/→", "up/open"),
-    ("space", "pick"),
-    ("enter", "open or pick"),
     (".", "dotfiles"),
     ("~", "home"),
-    ("esc", "done"),
 ];
-const PROMPT_HELP: &[(&str, &str)] = &[("enter", "ok"), ("esc", "cancel")];
-const MAX_TRANSFER_ROWS: usize = 6;
+const BROWSER_ITEMS_KEYS: &[(&str, &str)] = &[("space", "pick"), ("esc", "done")];
+const FILTER_FIELD: &str = " filter: ";
+const PROMPT_KEYS: &[(&str, &str)] = &[("enter", "ok"), ("esc", "cancel")];
+const SENDING_KEYS: &[(&str, &str)] = &[("c", "cancel"), ("q", "quit")];
+/// The longest a running transfer's text gets, after its channel; the window keeps room for it.
+const WIDEST_STAGE: &str = "waiting for them to accept...  9999s  100%";
+/// The same for the zip, after its name.
+const WIDEST_ZIPPING: &str = "  zipping...  9999s";
 const BAR_WIDTH: usize = 20;
 /// The animation moves one cell per tick.
 const TICK_MS: u128 = 100;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let rows =
-        (usize::from(app.pack.is_some()) + app.transfers.len()).min(MAX_TRANSFER_ROWS) as u16;
-    let [top, transfers, status, help] = Layout::vertical([
-        Constraint::Min(8),
-        Constraint::Length(if rows == 0 { 0 } else { rows + 2 }),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(f.area());
+    // No message, no row: the boxes reach the bottom of the terminal.
+    let status_rows = u16::from(!app.shown_status().is_empty());
+    let [top, status] =
+        Layout::vertical([Constraint::Min(8), Constraint::Length(status_rows)]).areas(f.area());
     draw_receivers(f, app, top, items_list(app));
     if app.browser.is_some() {
         // Floats over the receivers, which stay in sight around it, dimmed.
@@ -86,52 +89,97 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Clear, float);
         draw_browser(f, app, float, items_list(app));
     }
-    draw_transfers(f, app, transfers);
+    if app.sending() {
+        draw_sending(f, app, top);
+    }
     let status_style = if app.status_warn {
         Style::new().fg(WARN)
     } else {
         Style::new()
     };
     f.render_widget(
-        Paragraph::new(app.status.as_str()).style(status_style),
+        Paragraph::new(app.shown_status()).style(status_style),
         status,
     );
-    f.render_widget(Paragraph::new(help_line(app)), help);
     draw_naming(f, app, top.union(status));
 }
 
 /// The zip or label prompt, floating in the middle of `area`, which it dims.
 fn draw_naming(f: &mut Frame, app: &App, area: Rect) {
-    let (title, field, text) = match app.prompt {
-        Some(Prompt::Zip) => (" Send everything as one zip ", "zip name: ", &app.zip_buf),
-        Some(Prompt::Label) => (" Name this receiver ", "label: ", &app.label_buf),
+    // What follows the text: the zip's extension, which the name gets anyway.
+    let (title, field, text, after) = match app.prompt {
+        Some(Prompt::Zip) => (
+            " Send everything as one zip ",
+            "zip name: ",
+            &app.zip_buf,
+            ".zip",
+        ),
+        Some(Prompt::Label) => (" Name this receiver ", "label: ", &app.label_buf, ""),
+        Some(Prompt::Url) => (" Send a URL ", "url: ", &app.url_buf, ""),
         _ => return,
     };
     f.buffer_mut()
         .set_style(area, Style::new().add_modifier(Modifier::DIM));
     let float = area.centered(Constraint::Length(60), Constraint::Length(3));
     f.render_widget(Clear, float);
-    // Borders, the field's name and the cursor; the end of a long name stays in sight.
-    let room = usize::from(float.width).saturating_sub(field.len() + 3);
+    // Borders, the field's name, the cursor and the extension; the end of a long text, where
+    // the typing happens, stays in sight.
+    let room = usize::from(float.width).saturating_sub(field.len() + after.len() + 3);
+    let shown = tail(text, room);
     let line = Line::from(vec![
         field.fg(ACCENT).bold(),
-        tail(text, room).into(),
-        "_".fg(ACCENT),
+        shown.clone().into(),
+        after.dim(),
     ]);
-    f.render_widget(Paragraph::new(line).block(pane(title, true)), float);
+    let block = pane(title).title_bottom(keys_line(PROMPT_KEYS, usize::MAX).right_aligned());
+    f.render_widget(Paragraph::new(line).block(block), float);
+    // The terminal's own cursor, not a drawn `_`: a `_` typed in the text must show as one.
+    let x = float.x + 1 + (field.len() + Span::from(shown).width()) as u16;
+    f.set_cursor_position((x, float.y + 1));
 }
 
-/// A bordered pane; the one that takes the keys has a plain border, the others dim.
-fn pane<'a>(title: impl Into<String>, active: bool) -> Block<'a> {
-    let border = if active {
-        Style::new()
-    } else {
-        Style::new().dim()
-    };
+/// A bordered pane.
+fn pane<'a>(title: impl Into<String>) -> Block<'a> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(border)
         .title(Span::from(title.into()).bold())
+}
+
+/// ` key what ` for each of `keys` that fits in `room` cells, in order: the first that does
+/// not fit ends the list, so the most important keys stay.
+fn keys_line(keys: &[(&'static str, &'static str)], room: usize) -> Line<'static> {
+    let mut line = Line::default();
+    for (key, what) in keys {
+        let entry: [Span; 5] = [
+            " ".into(),
+            key.fg(ACCENT).bold(),
+            " ".into(),
+            what.dim(),
+            " ".into(),
+        ];
+        if line.width() + entry.iter().map(Span::width).sum::<usize>() > room {
+            break;
+        }
+        line.spans.extend(entry);
+    }
+    line
+}
+
+/// Writes `keys` into the bottom border of the box drawn on `area`, from its left corner,
+/// leaving `reserve` cells for what the box says at the right of that border.
+fn border_keys(f: &mut Frame, area: Rect, keys: &[(&'static str, &'static str)], reserve: usize) {
+    let room = usize::from(area.width.saturating_sub(2)).saturating_sub(reserve);
+    border_line(f, area, keys_line(keys, room));
+}
+
+fn border_line(f: &mut Frame, area: Rect, line: Line<'static>) {
+    let row = Rect::new(
+        area.x + 1,
+        area.bottom().saturating_sub(1),
+        area.width.saturating_sub(2),
+        1,
+    );
+    f.render_widget(Paragraph::new(line), row);
 }
 
 /// The cursor row. Reverse video would turn every colored span into a block of its color,
@@ -176,7 +224,6 @@ fn outcome_color(t: &Transfer) -> Color {
 /// Queued items: paths by file name (the full path is what gets sent), folders marked, URLs
 /// in full. With zipping on, the title names the zip and URLs say they go beside it.
 fn items_list(app: &App) -> List<'static> {
-    let active = app.browser.is_none() && app.view == View::Receivers && app.focus == Focus::Items;
     let zipping = app.zip_name.is_some() && !app.paths().is_empty();
     let rows: Vec<ListItem<'static>> = app
         .items
@@ -200,39 +247,43 @@ fn items_list(app: &App) -> List<'static> {
         Some(name) => format!(" Items to send ({}) → {name}.zip ", app.items.len()),
         None => format!(" Items to send ({}) ", app.items.len()),
     };
-    let list = List::new(rows).block(pane(title, active));
-    if active { highlighted(list) } else { list }
+    List::new(rows).block(pane(title))
 }
 
 fn draw_receivers(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
-    let [details, items_area] = Layout::vertical([
-        Constraint::Min(6),
-        Constraint::Length(app.items.len().clamp(4, 12) as u16 + 2),
-    ])
-    .areas(right);
-    match app.view {
+    // A third for the queue, which can be long; Details has a handful of lines. Fixed, so
+    // adding an item does not move the boxes.
+    let [details, items_area] =
+        Layout::vertical([Constraint::Ratio(2, 3), Constraint::Ratio(1, 3)]).areas(right);
+    let items_keys = match app.view {
         View::Receivers => {
             receiver_list(f, app, left);
             receiver_details(f, app, details);
+            ITEMS_KEYS
         }
         View::Nearby => {
             nearby_list(f, app, left);
             device_details(f, app, details);
+            NEARBY_ITEMS_KEYS
         }
-    }
+    };
     // Under the floating browser, which says it in its own items pane.
     let how = match app.browser {
         Some(_) => None,
-        None => Some("press f to pick files, or drop them here"),
+        None => Some("f for files, u for a URL, or drop them here"),
     };
     draw_items(f, app, items_area, items, how);
+    border_keys(f, items_area, items_keys, 0);
 }
 
 /// The items pane; empty, it says how to fill it from where it is drawn, centered.
 fn draw_items(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>, how: Option<&str>) {
-    f.render_stateful_widget(items, area, &mut app.items_state);
+    // Scrolled to the end of a queue longer than the box: the newest items, the one `x`
+    // removes among them. Selected without a highlight, only to scroll.
+    let mut end = ListState::default().with_selected(app.items.len().checked_sub(1));
+    f.render_stateful_widget(items, area, &mut end);
     if let Some(how) = how.filter(|_| app.items.is_empty()) {
         hint(f, area, how);
     }
@@ -303,17 +354,78 @@ fn receiver_list(f: &mut Frame, app: &mut App, area: Rect) {
         Some(e) => Span::from(format!(" {e} ")).fg(BAD),
         None => Span::from(app.scan_note.clone()).fg(WARN),
     };
-    let active = app.focus == Focus::Receivers;
+    let reserve = note.width();
     let empty = rows.is_empty();
-    let list = highlighted(List::new(rows)).block(pane(title, active).title_bottom(note));
-    f.render_stateful_widget(list, area, &mut app.peer_state);
+    let block = pane(title).title_bottom(Line::from(note).right_aligned());
+    let inner = block.inner(area);
+    let shown = rows.len();
+    f.render_widget(block, area);
+    f.render_stateful_widget(highlighted(List::new(rows)), inner, &mut app.peer_state);
+    list_keys(f, app, area, RECEIVERS_KEYS, reserve);
+    // Centered like every hint: why the list is empty, then what it takes to show up here.
+    // It answers "why is my phone not here?", so it stays under a short list, and yields to
+    // one that reaches it.
+    let mut lines: Vec<Line> = Vec::new();
     if empty {
         let looking = "looking for AirDrop receivers...";
-        hint(
-            f,
-            area,
-            empty_list_hint(app, looking, "no receiver in reach yet", app.peers.len()),
-        );
+        let why = empty_list_hint(app, looking, "no receiver in reach yet", app.peers.len());
+        lines.extend([Line::from(why), Line::default()]);
+    }
+    lines.extend(
+        wrap_balanced(START_HINT, inner.width.saturating_sub(2).into())
+            .into_iter()
+            .map(Line::from),
+    );
+    let [middle] = Layout::vertical([Constraint::Length(lines.len() as u16)])
+        .flex(Flex::Center)
+        .areas(inner);
+    // One empty row at least between the last receiver and the hint.
+    if shown < usize::from(middle.y - inner.y) {
+        let text = Paragraph::new(lines).centered().dim().italic();
+        f.render_widget(text, middle);
+    }
+}
+
+/// `text` in as few lines as fit in `width` columns, made as even as possible: a greedy wrap
+/// leaves a word or two alone on the last line.
+fn wrap_balanced(text: &str, width: usize) -> Vec<String> {
+    let rows = wrap_words(text, width).len();
+    (text.chars().count() / rows.max(1)..width)
+        .map(|w| wrap_words(text, w))
+        .find(|lines| lines.len() <= rows)
+        .unwrap_or_else(|| wrap_words(text, width))
+}
+
+/// `text` in lines of at most `width` columns, broken between words.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
+/// The list's keys in its bottom border, or the filter being typed.
+fn list_keys(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    keys: &[(&'static str, &'static str)],
+    reserve: usize,
+) {
+    match app.prompt == Some(Prompt::Filter) {
+        true => {
+            border_line(f, area, filter_line(app));
+            let typed = FILTER_FIELD.len() + Span::from(app.filter.as_str()).width();
+            f.set_cursor_position((area.x + 1 + typed as u16, area.bottom().saturating_sub(1)));
+        }
+        false => border_keys(f, area, keys, reserve),
     }
 }
 
@@ -334,15 +446,25 @@ fn receiver_details(f: &mut Frame, app: &App, area: Rect) {
                 .collect(),
         ),
         None => {
-            let block = pane(" Details ", app.focus == Focus::Details);
+            let block = pane(" Details ");
             f.render_widget(block, area);
             return hint(f, area, "no receiver selected");
         }
     };
+    // Its keys only when there is more than fits, or to scroll back.
+    // ponytail: rows counted as if wrapped at any character; a word wrap can take one more, so
+    // the keys may stay hidden while the last row is cut. Paragraph::line_count is exact but
+    // behind ratatui's unstable-rendered-line-info feature.
+    let width = usize::from(area.width.saturating_sub(2)).max(1);
+    let rows: usize = lines.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+    let more = rows > usize::from(area.height.saturating_sub(2)) || app.details_scroll > 0;
     let text = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((app.details_scroll, 0));
-    f.render_widget(text.block(pane(head, app.focus == Focus::Details)), area);
+    f.render_widget(text.block(pane(head)), area);
+    if more {
+        border_keys(f, area, DETAILS_KEYS, 0);
+    }
 }
 
 /// Four signal bars, the strong ones lit.
@@ -392,13 +514,19 @@ fn nearby_list(f: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
-    let mut block = pane(title, true);
-    if let Some(e) = &app.ble_error {
-        block = block.title_bottom(Span::from(format!(" {e} ")).fg(BAD));
-    }
+    let note = Span::from(
+        app.ble_error
+            .as_ref()
+            .map(|e| format!(" {e} "))
+            .unwrap_or_default(),
+    )
+    .fg(BAD);
+    let reserve = note.width();
+    let block = pane(title).title_bottom(Line::from(note).right_aligned());
     let empty = rows.is_empty();
     let list = highlighted(List::new(rows)).block(block);
     f.render_stateful_widget(list, area, &mut app.nearby_state);
+    list_keys(f, app, area, NEARBY_KEYS, reserve);
     if empty {
         let looking = "listening over Bluetooth...";
         hint(
@@ -411,7 +539,7 @@ fn nearby_list(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn device_details(f: &mut Frame, app: &App, area: Rect) {
     let Some(d) = app.selected_device() else {
-        f.render_widget(pane(" Details ", false), area);
+        f.render_widget(pane(" Details "), area);
         return hint(f, area, "no device selected");
     };
     let row = |k: &str, v: Span<'static>| Line::from(vec![format!("{k:<9}").fg(ACCENT), v]);
@@ -446,7 +574,7 @@ fn device_details(f: &mut Frame, app: &App, area: Rect) {
             .dim(),
     ));
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    f.render_widget(text.block(pane(format!(" {} ", d.kind), false)), area);
+    f.render_widget(text.block(pane(format!(" {} ", d.kind))), area);
 }
 
 fn draw_browser(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) {
@@ -479,7 +607,8 @@ fn draw_browser(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) 
         left.width.saturating_sub(4).into(),
     );
     let error = Span::from(b.error.clone().unwrap_or_default()).fg(BAD);
-    let block = pane(format!(" {path} "), true).title_bottom(error);
+    let reserve = error.width();
+    let block = pane(format!(" {path} ")).title_bottom(Line::from(error).right_aligned());
     let empty = match b.entries.iter().all(|e| e.is_parent()) {
         false => None,
         true if b.hidden => Some("empty folder"),
@@ -493,10 +622,12 @@ fn draw_browser(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) 
     if let Some(text) = empty {
         hint(f, left, text);
     }
+    border_keys(f, left, BROWSER_KEYS, reserve);
     draw_items(f, app, right, items, Some("space picks a file or a folder"));
+    border_keys(f, right, BROWSER_ITEMS_KEYS, 0);
 }
 
-fn pack_row(p: &Pack) -> ListItem<'_> {
+fn pack_row(p: &Pack) -> Line<'_> {
     let mut line = vec![p.name.clone().bold(), "  ".into()];
     match &p.result {
         None => line.extend([
@@ -507,7 +638,7 @@ fn pack_row(p: &Pack) -> ListItem<'_> {
         Some(Err(e)) if e == "canceled" => line.push("zipping canceled".fg(WARN)),
         Some(Err(e)) => line.push(format!("zipping failed: {e}").fg(BAD)),
     }
-    ListItem::new(Line::from(line))
+    Line::from(line)
 }
 
 /// Our antenna `>` and the receiver's `<`, a Y turned on its side at each end, joined by a
@@ -546,14 +677,22 @@ fn channel(link: Link, outcome: Option<Outcome>, tick: u64) -> Vec<Span<'static>
         .collect()
 }
 
-fn draw_transfers(f: &mut Frame, app: &App, area: Rect) {
-    let packs = app.pack.iter().map(pack_row);
-    let width = |name: &str| Span::from(name).width();
+/// The batch's window, floating over the dimmed screen: the zip, then one channel per
+/// receiver. The status line stays undimmed, for macOS's AirDrop code hint.
+///
+/// Sized once per batch, from what does not change while it runs (title, receivers, zip
+/// name) and room for the widest running text: stages and timers come and go without the
+/// window moving. An end summary longer than that is clipped; the status line has it whole.
+fn draw_sending(f: &mut Frame, app: &App, area: Rect) {
+    let width = |s: &str| Span::from(s).width();
     // Names padded to one width, so the antennas line up.
-    let names = app.transfers.iter().map(|t| width(&t.name)).max();
-    let rows: Vec<ListItem> = packs
+    let names = app.receivers.iter().map(|n| width(n)).max().unwrap_or(0);
+    let rows: Vec<Line> = app
+        .pack
+        .iter()
+        .map(pack_row)
         .chain(app.transfers.iter().map(|t| {
-            let pad = names.unwrap_or(0) - width(&t.name) + 2;
+            let pad = names.saturating_sub(width(&t.name)) + 2;
             let tick = (t.started.elapsed().as_millis() / TICK_MS) as u64;
             let mut line = vec![t.name.clone().bold(), " ".repeat(pad).into()];
             line.extend(channel(t.link, t.outcome, tick));
@@ -563,45 +702,47 @@ fn draw_transfers(f: &mut Frame, app: &App, area: Rect) {
             }
             if let Some((done, total)) = t.progress {
                 let pct = (done.saturating_mul(100) / total).min(100);
-                line.extend([
-                    format!("  {pct:>3}%").bold(),
-                    format!("  {} of {}", human(done), human(total)).dim(),
-                ]);
+                line.push(format!("  {pct:>3}%").bold());
             }
-            ListItem::new(Line::from(line))
+            Line::from(line)
         }))
         .collect();
-    f.render_widget(List::new(rows).block(pane(" Transfers ", false)), area);
+    let cancel = keys_line(SENDING_KEYS, usize::MAX);
+    let channels = match app.receivers.is_empty() {
+        true => 0,
+        false => names + 2 + BAR_WIDTH + 2 + 2 + width(WIDEST_STAGE),
+    };
+    let pack = app
+        .pack
+        .as_ref()
+        .map_or(0, |p| width(&p.name) + width(WIDEST_ZIPPING));
+    let inner = [width(&app.batch), cancel.width(), channels, pack]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let lines = usize::from(app.pack.is_some()) + app.receivers.len();
+    // Borders, two columns of padding each side, a blank row above and below.
+    let float = area.centered(
+        Constraint::Length(inner as u16 + 6),
+        Constraint::Length(lines as u16 + 4),
+    );
+    f.buffer_mut()
+        .set_style(area, Style::new().add_modifier(Modifier::DIM));
+    f.render_widget(Clear, float);
+    let mut block = pane(app.batch.clone()).padding(Padding::new(2, 2, 1, 1));
+    if app.busy() {
+        block = block.title_bottom(cancel.right_aligned());
+    }
+    f.render_widget(Paragraph::new(rows).block(block), float);
 }
 
-fn help_line(app: &App) -> Line<'_> {
-    if app.prompt == Some(Prompt::Filter) {
-        return Line::from(vec![
-            "filter: ".fg(ACCENT).bold(),
-            app.filter.as_str().into(),
-            "_".fg(ACCENT),
-            "   enter ok  esc cancel".dim(),
-        ]);
-    }
-    let keys = match (app.prompt.is_some(), app.browser.is_some(), app.view) {
-        (true, ..) => PROMPT_HELP,
-        (false, true, _) => BROWSER_HELP,
-        (false, false, View::Nearby) => NEARBY_HELP,
-        (false, false, View::Receivers) => HELP,
-    };
-    let spans: Vec<Span> = keys
-        .iter()
-        .flat_map(|(key, what)| {
-            [
-                " ".into(),
-                key.fg(ACCENT).bold(),
-                " ".into(),
-                what.dim(),
-                " ".into(),
-            ]
-        })
-        .collect();
-    Line::from(spans)
+/// The filter being typed, in place of the list's keys.
+fn filter_line(app: &App) -> Line<'static> {
+    Line::from(vec![
+        FILTER_FIELD.fg(ACCENT).bold(),
+        app.filter.clone().into(),
+        "   enter ok  esc cancel ".dim(),
+    ])
 }
 
 /// Decimal units, as Finder shows them.
@@ -810,7 +951,7 @@ mod tests {
         press(&mut a, KeyCode::Char('b'));
         let screen = render(&mut a, 100, 20);
         assert!(screen.contains("Receivers (1/2 match /b)"));
-        assert!(screen.contains("filter: b_"));
+        assert!(screen.contains("filter: b   enter ok"), "{screen}");
     }
 
     #[test]
@@ -867,13 +1008,96 @@ mod tests {
     }
 
     #[test]
-    fn shows_transfer_progress() {
+    fn each_box_lists_its_keys_in_its_bottom_border() {
         let tmp = tempfile::tempdir().unwrap();
-        let bin = fake_backend(
-            tmp.path(),
-            r#"echo '{"event":"progress","data":{"BytesCopied":3000000,"TotalBytes":10000000}}' >&2
-read _"#,
+        let (tx, _rx) = mpsc::channel();
+        let mut a = App::new(Backend::new("/nonexistent"), tx, tmp.path().into());
+        // What it takes to show up, in the receivers box, before and after anyone does.
+        for scan in [None, Some(json!({"peers": [{"id": "a", "name": "Alice"}]}))] {
+            if let Some(scan) = scan {
+                a.on_msg(Msg::Scan(Ok(scan)));
+            }
+            let buf = render_buffer(&mut a, 110, 24);
+            let screen = text(&buf);
+            let hint = cell_of(&buf, "receivers must be awake").modifier;
+            assert!(hint.contains(Modifier::ITALIC | Modifier::DIM), "{screen}");
+            assert_eq!(screen.matches("receivers must be awake").count(), 1);
+            let hint_x = screen
+                .lines()
+                .find_map(|l| l.find("receivers must"))
+                .unwrap();
+            assert!(hint_x < 55, "in the receivers box:\n{screen}");
+        }
+        assert!(render(&mut a, 110, 24).contains("[ ] Alice"));
+
+        // Which box, by where its bottom border is: the two lists end on the last row of
+        // boxes. Wide like a full-screen terminal, where every key fits.
+        let receivers = [
+            ("j/k move", "list"),
+            ("space mark", "list"),
+            ("/ filter", "list"),
+            ("tab nearby", "list"),
+            ("n label", "list"),
+            ("q quit", "list"),
+            ("f files", "items"),
+            ("z zip", "items"),
+            ("enter send", "items"),
+            ("x/X remove/clear", "items"),
+        ];
+        let nearby = [
+            ("j/k move", "list"),
+            ("/ filter", "list"),
+            ("tab receivers", "list"),
+            ("q quit", "list"),
+            ("f files", "items"),
+            ("X clear", "items"),
+        ];
+        for (tab, expected) in [(false, &receivers[..]), (true, &nearby[..])] {
+            if tab {
+                press(&mut a, KeyCode::Tab);
+            }
+            let screen = render(&mut a, 160, 24);
+            assert!(!screen.contains("focus"), "no focus to move:\n{screen}");
+            let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+            let last = rows.iter().rposition(|r| r[0] == '╰').unwrap();
+            assert_eq!(
+                last, 23,
+                "no message, the boxes reach the bottom:\n{screen}"
+            );
+            // The receivers box's right edge.
+            let split = rows[0].iter().position(|c| *c == '╮').unwrap();
+            for (entry, want) in expected {
+                let wanted: Vec<char> = entry.chars().collect();
+                let (row, col) = rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, r)| {
+                        let x = r.windows(wanted.len()).position(|w| w == wanted)?;
+                        Some((y, x))
+                    })
+                    .unwrap_or_else(|| panic!("{entry:?} not shown:\n{screen}"));
+                let got = match (row, col < split) {
+                    (r, true) if r == last => "list",
+                    (r, false) if r == last => "items",
+                    _ => "elsewhere",
+                };
+                assert_eq!(got, *want, "{entry}:\n{screen}");
+            }
+        }
+        // A message takes the last row, under the boxes.
+        press(&mut a, KeyCode::Enter);
+        let screen = render(&mut a, 160, 24);
+        let rows: Vec<&str> = screen.lines().collect();
+        assert!(
+            rows[22].starts_with('╰') && !rows[23].trim().is_empty(),
+            "{screen}"
         );
+    }
+
+    #[test]
+    fn a_send_floats_in_a_window_that_holds_still() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_backend(tmp.path(), "read _");
         let (tx, rx) = mpsc::channel();
         let mut a = App::new(Backend::new(bin), tx, fs::canonicalize(tmp.path()).unwrap());
         a.on_msg(Msg::Scan(Ok(
@@ -882,15 +1106,51 @@ read _"#,
         a.add_items(["https://example.com".to_owned()]);
         press(&mut a, KeyCode::Char(' '));
         press(&mut a, KeyCode::Enter);
-        a.on_msg(recv(&rx));
-        let buf = render_buffer(&mut a, 100, 20);
-        a.cancel();
-        let screen = text(&buf);
+        // The window's corners: top-left, bottom-right.
+        let frame = |a: &mut App| -> ((usize, usize), (usize, usize), String) {
+            // Tall, so the receivers pane behind shows outside the window.
+            let buf = render_buffer(a, 100, 40);
+            let screen = text(&buf);
+            let rows: Vec<&str> = screen.lines().collect();
+            let at = |row: usize, c: char| rows[row].chars().position(|x| x == c).unwrap();
+            let top = rows.iter().position(|l| l.contains("Sending")).unwrap();
+            let bottom = top + rows[top..].iter().position(|l| l.contains("╯")).unwrap();
+            let x = at(top, '╭');
+            let right = rows[bottom].chars().count()
+                - 1
+                - rows[bottom].chars().rev().position(|c| c == '╯').unwrap();
+            ((x, top), (right, bottom), screen)
+        };
+        let (start, end, screen) = frame(&mut a);
+        assert!(screen.contains("Sending https://example.com to Fake iPhone"));
         assert!(screen.contains("Fake iPhone  >~"), "{screen}");
-        assert!(screen.contains("~<  sending"), "{screen}");
-        assert!(screen.contains(" 30%  3.0 MB of 10.0 MB"));
-        assert!(screen.contains("AirDrop code"));
-        assert_eq!(fg_of(&buf, "sending"), ACCENT);
+        assert!(screen.contains("~<  starting...  0s"), "{screen}");
+        assert!(screen.contains("c cancel  q quit ╯"), "{screen}");
+
+        let stage = |stage: &str, progress| Msg::Stage {
+            index: 0,
+            stage: stage.into(),
+            progress,
+        };
+        a.on_msg(stage("waiting_for_answer", None));
+        let (s2, e2, screen) = frame(&mut a);
+        assert!(
+            screen.contains("waiting for them to accept...  0s"),
+            "{screen}"
+        );
+        assert_eq!((s2, e2), (start, end), "the longest stage moved the window");
+        a.on_msg(stage("progress", Some((3_000_000, 10_000_000))));
+        let (s3, e3, screen) = frame(&mut a);
+        assert!(screen.contains("~<  sending  0s   30%"), "{screen}");
+        assert_eq!((s3, e3), (start, end), "the percentage moved the window");
+
+        let buf = render_buffer(&mut a, 100, 40);
+        // The screen behind is dimmed; the AirDrop code hint in the status line is not.
+        let dim = |s: &str| cell_of(&buf, s).modifier.contains(Modifier::DIM);
+        assert!(dim("Receivers (1)"));
+        assert!(!dim("sending") && !dim("AirDrop code"));
+        a.cancel();
+        while !matches!(recv(&rx), Msg::Done { .. }) {}
     }
 
     #[test]
@@ -925,6 +1185,19 @@ esac"#,
         assert_eq!(fg_of(&buf, "sent 1 item(s)"), GOOD);
         assert_eq!(fg_of(&buf, "declined or canceled"), WARN);
         assert_eq!(fg_of(&buf, "failed at connecting: boom"), BAD);
+        // Nothing left to cancel: the window's bottom border loses its key.
+        assert!(!text(&buf).contains("c cancel"), "{}", text(&buf));
+
+        // The window goes once its hold is over; the status line keeps every outcome.
+        a.ended = a.ended.map(|t| t - crate::app::HOLD);
+        let screen = render(&mut a, 200, 24);
+        assert!(!screen.contains(">~"), "{screen}");
+        assert!(
+            screen.contains(
+                "Alice: sent 1 item(s); Bob: declined or canceled by them; Carol: failed at connecting: boom"
+            ),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -955,7 +1228,7 @@ esac"#,
 
         press(&mut a, KeyCode::Char('z'));
         let screen = render(&mut a, 100, 20);
-        assert!(screen.contains("zip name: Docs_"), "{screen}");
+        assert!(screen.contains("zip name: Docs.zip"), "{screen}");
         a.zip_buf = "Trip".into();
         press(&mut a, KeyCode::Enter);
         a.set_tools(slow);
@@ -1003,7 +1276,7 @@ esac"#,
     fn an_empty_items_pane_says_how_to_fill_it() {
         let tmp = tempfile::tempdir().unwrap();
         let mut a = app(tmp.path());
-        let hint = "press f to pick files, or drop them here";
+        let hint = "f for files, u for a URL, or drop them here";
         let buf = render_buffer(&mut a, 100, 20);
         let style = cell_of(&buf, hint).modifier;
         assert!(
@@ -1044,7 +1317,7 @@ esac"#,
     }
 
     #[test]
-    fn the_items_pane_scrolls_to_every_item() {
+    fn a_long_queue_shows_its_end_where_x_acts() {
         let tmp = tempfile::tempdir().unwrap();
         let mut a = app(tmp.path());
         let files = (0..20).map(|i| {
@@ -1055,14 +1328,17 @@ esac"#,
         a.add_items(files.collect::<Vec<_>>());
         let screen = render(&mut a, 100, 24);
         assert!(screen.contains("Items to send (20)"), "{screen}");
-        assert!(!screen.contains("file19.txt"), "only the first rows fit");
-        press(&mut a, KeyCode::Right);
-        press(&mut a, KeyCode::Right);
-        for _ in 0..19 {
-            press(&mut a, KeyCode::Char('j'));
-        }
+        assert!(
+            screen.contains("file19.txt") && !screen.contains("file0.txt"),
+            "{screen}"
+        );
+        press(&mut a, KeyCode::Char('x'));
         let screen = render(&mut a, 100, 24);
-        assert!(screen.contains("> file19.txt"), "{screen}");
+        assert!(
+            screen.contains("file18.txt") && !screen.contains("file19.txt"),
+            "{screen}"
+        );
+        assert!(!screen.contains("> file"), "nothing highlighted:\n{screen}");
     }
 
     #[test]
@@ -1090,6 +1366,110 @@ esac"#,
     }
 
     #[test]
+    fn text_fields_show_what_is_typed_and_the_real_cursor_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        let draw = |a: &mut App| {
+            let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            t.draw(|f| draw(f, a)).unwrap();
+            let b = t.backend();
+            (text(b.buffer()), b.cursor_visible(), b.cursor_position())
+        };
+        let (_, visible, _) = draw(&mut a);
+        assert!(!visible, "no field, no cursor");
+        a.add_items([tmp.path().display().to_string()]);
+        // Each field with a `_` typed at its end: it shows, and the cursor sits right after.
+        for (key, field, after) in [
+            ('u', "url: ", ""),
+            ('z', "zip name: ", ".zip"),
+            ('/', " filter: ", ""),
+        ] {
+            press(&mut a, KeyCode::Char(key));
+            if key == 'z' {
+                a.zip_buf.clear();
+            }
+            let typed = match key {
+                'u' => "https://example.com/a_",
+                'z' => "my_trip_",
+                _ => "b_",
+            };
+            a.paste(typed);
+            let (screen, visible, at) = draw(&mut a);
+            let shown = format!("{field}{typed}{after}");
+            let row = screen.lines().position(|l| l.contains(&shown));
+            let row = row.unwrap_or_else(|| panic!("{shown:?} not shown:\n{screen}"));
+            let line = screen.lines().nth(row).unwrap();
+            let x = line[..line.find(&shown).unwrap()].chars().count() + field.len() + typed.len();
+            assert!(visible, "{field}");
+            assert_ne!(line.chars().nth(x), Some('_'), "a drawn cursor:\n{screen}");
+            assert_eq!(
+                (at.x as usize, at.y as usize),
+                (x, row),
+                "{field}:\n{screen}"
+            );
+            press(&mut a, KeyCode::Esc);
+        }
+    }
+
+    #[test]
+    fn the_receivers_hint_is_centered_and_yields_to_a_long_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        let scan = |n: usize| {
+            let peers: Vec<_> = (0..n)
+                .map(|i| json!({"id": format!("p{i}"), "name": format!("Peer {i}")}))
+                .collect();
+            Msg::Scan(Ok(json!({ "peers": peers })))
+        };
+        // The box spans rows 0 to 22 of 24: its middle is row 11.
+        a.on_msg(scan(3));
+        let screen = render(&mut a, 110, 24);
+        let row = screen
+            .lines()
+            .position(|l| l.contains("receivers must be awake"));
+        assert!(matches!(row, Some(10..=12)), "{screen}");
+        a.on_msg(scan(30));
+        let screen = render(&mut a, 110, 24);
+        assert!(screen.contains("Peer 20"));
+        assert!(!screen.contains("receivers must be awake"), "{screen}");
+    }
+
+    #[test]
+    fn long_details_scroll_with_shift_j_k() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        a.on_msg(Msg::Scan(Ok(
+            json!({"peers": [{"id": "a", "name": "Alice"}, {"id": "b", "name": "Bob"}]}),
+        )));
+        assert!(
+            !render(&mut a, 100, 24).contains("J/K scroll"),
+            "it all fits"
+        );
+        a.peers[0].info = (0..30).map(|i| ("model", format!("row{i:02}"))).collect();
+        a.peers[1].info = (0..30).map(|i| ("model", format!("bob{i:02}"))).collect();
+        let screen = render(&mut a, 100, 24);
+        assert!(screen.contains("row00") && !screen.contains("row29"));
+        assert!(screen.contains("J/K scroll"), "{screen}");
+        for _ in 0..40 {
+            press(&mut a, KeyCode::Char('J'));
+        }
+        let screen = render(&mut a, 100, 24);
+        assert!(
+            !screen.contains("row00") && screen.contains("row29"),
+            "{screen}"
+        );
+        press(&mut a, KeyCode::Char('K'));
+        assert!(render(&mut a, 100, 24).contains("row28"));
+        // Another receiver starts at its top.
+        press(&mut a, KeyCode::Char('J'));
+        press(&mut a, KeyCode::Char('j'));
+        assert!(render(&mut a, 100, 24).contains("bob00"));
+        press(&mut a, KeyCode::Char('J'));
+        press(&mut a, KeyCode::Char('k'));
+        assert!(render(&mut a, 100, 24).contains("row00"));
+    }
+
+    #[test]
     fn the_label_prompt_is_shown() {
         let tmp = tempfile::tempdir().unwrap();
         let mut a = app(tmp.path());
@@ -1098,7 +1478,7 @@ esac"#,
         )));
         press(&mut a, KeyCode::Char('n'));
         a.label_buf = "Mum".into();
-        assert!(render(&mut a, 100, 20).contains("label: Mum_"));
+        assert!(render(&mut a, 100, 20).contains("label: Mum "));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! attributes in `__MACOSX`, as Finder does.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -44,6 +45,37 @@ pub fn scratch_dir() -> io::Result<PathBuf> {
     }
     fs::create_dir_all(&dir)?;
     fs::canonicalize(dir)
+}
+
+/// Deletes `dir` without waiting for the disk, which takes seconds for a staged copy of a big
+/// folder (9 s for 60k files): it is renamed out of the way at once, then `rm -rf` erases it
+/// in its own process group, so neither green's exit nor a ^C or a hangup cuts it short.
+pub fn discard(dir: &Path) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    // Not `green-`: what is left under that name is a leak.
+    let trash = env::temp_dir().join(format!(".green-trash-{}-{n}", process::id()));
+    if fs::rename(dir, &trash).is_err() {
+        // Another volume, or a name taken: the slow way.
+        let _ = fs::remove_dir_all(dir);
+        return;
+    }
+    let rm = crate::backend::spawn(
+        Command::new("/bin/rm")
+            .arg("-rf")
+            .arg(&trash)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0),
+    );
+    match rm {
+        // Reaped here; once green is gone, by launchd.
+        Ok(mut child) => drop(thread::spawn(move || child.wait())),
+        Err(_) => {
+            let _ = fs::remove_dir_all(&trash);
+        }
+    }
 }
 
 /// A zip name as typed, without `.zip`, or why it cannot be used.
@@ -163,7 +195,7 @@ pub fn zip(
                     .map_err(|e| format!("zip missing: {e}"))
             });
         // The staged copies are not needed once the zip exists, or failed to.
-        let _ = fs::remove_dir_all(&stage_root);
+        discard(&stage_root);
         let _ = tx.send(Msg::Packed { result });
     }));
     (job, dest)
@@ -222,6 +254,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::testutil::{fake_backend, recv};
@@ -329,6 +362,44 @@ mod tests {
         }
         job.cancel();
         assert!(matches!(recv(&rx), Msg::Packed { result: Err(w) } if w == "canceled"));
+    }
+
+    #[test]
+    fn a_cancel_answers_at_once_however_big_the_stage() {
+        // A staged copy of a repo with its target/ (60k files) took 9 s to delete, and the
+        // cancel waited for it: the window looked frozen, and a quit hung on it.
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        let fill = format!(
+            r#"for a; do d="$a"; done
+cd "$d" || exit 1
+i=0; while [ $i -lt 20000 ]; do : > f$i; i=$((i+1)); done
+: > "{}"
+exec sleep 30"#,
+            ready.display()
+        );
+        let slow = Tools {
+            cp: fake_backend(tmp.path(), &fill),
+            ditto: "/nonexistent/ditto".into(),
+        };
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (job, _) = zip(&slow, &[tmp.path()], "X", &scratch, tx);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the fake never filled the stage");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let asked = Instant::now();
+        job.cancel();
+        assert!(matches!(recv(&rx), Msg::Packed { result: Err(w) } if w == "canceled"));
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert!(!scratch.join("stage").exists());
     }
 
     #[test]
