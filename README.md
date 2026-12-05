@@ -2,8 +2,6 @@
 
 Propagate data efficiently with a Terminal User Interface (TUI) for AirDrop. See who is around, send files, folders and URLs to several receivers at once.
 
-Selected elements can be compressed automatically into one instance and sent with a custom name.
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif">
   <img alt="green finds the receivers nearby, picks two items in its file browser, adds a link with u and sends all three to three receivers" src="assets/demo-light.gif">
@@ -30,11 +28,10 @@ green
 
 - See who is around, live, with their model and AirDrop mode.
 - Queue files, folders and URLs: drop them on the window, pick them in the file browser or type a URL.
+- Pick what just landed: the file browser lists the newest elements first, or sorts them by name.
 - Send them to several receivers at once, zipped into one named file if you like.
 - Follow each transfer, and cancel it.
 - See the Apple devices heard nearby over Bluetooth.
-
-Each box lists its keys in its bottom border.
 
 ### Command line interface (CLI)
 The same, without a screen, for scripts and agents:

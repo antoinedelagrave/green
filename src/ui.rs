@@ -7,6 +7,7 @@
 
 use std::env;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
@@ -63,6 +64,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("j/k", "move"),
     ("←/→", "up/open"),
     (".", "dotfiles"),
+    ("t", "newest"),
     ("~", "home"),
 ];
 const BROWSER_ITEMS_KEYS: &[(&str, &str)] = &[("space", "pick"), ("esc", "done")];
@@ -73,7 +75,7 @@ const SENDING_KEYS: &[(&str, &str)] = &[("c", "cancel"), ("q", "quit")];
 const WIDEST_STAGE: &str = "waiting for them to accept...  9999s  100%";
 /// The same for the zip, after its name.
 const WIDEST_ZIPPING: &str = "  zipping...  9999s";
-const BAR_WIDTH: usize = 20;
+const BAR_WIDTH: usize = 10;
 /// The animation moves one cell per tick.
 const TICK_MS: u128 = 100;
 
@@ -596,6 +598,7 @@ fn draw_browser(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) 
     };
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
+    let newest = b.newest;
     let rows: Vec<ListItem> = b
         .entries
         .iter()
@@ -604,12 +607,17 @@ fn draw_browser(f: &mut Frame, app: &mut App, area: Rect, items: List<'static>) 
                 true => "    ".into(),
                 false => check(app.items.contains(&e.canon)),
             };
+            // Newest first, the age says why a row sits where it does.
+            let age = match newest && !e.is_parent() {
+                true => format!("  {}", ago(e.time)),
+                false => String::new(),
+            };
             ListItem::new(Line::from(match e.is_dir {
-                true => vec![mark, format!("{}/", e.name).fg(FOLDER).bold()],
+                true => vec![mark, format!("{}/", e.name).fg(FOLDER).bold(), age.dim()],
                 false => vec![
                     mark,
                     e.name.clone().into(),
-                    format!("  {}", human(e.size)).dim(),
+                    format!("  {}{age}", human(e.size)).dim(),
                 ],
             }))
         })
@@ -768,6 +776,21 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
+/// How long ago, in its largest whole unit; a time ahead (the clock was set back) is now.
+fn ago(t: SystemTime) -> String {
+    let s = SystemTime::now()
+        .duration_since(t)
+        .unwrap_or_default()
+        .as_secs();
+    match s {
+        0..60 => "just now".into(),
+        60..3_600 => format!("{} min ago", s / 60),
+        3_600..86_400 => format!("{} h ago", s / 3_600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
 /// `s` if it fits in `max` characters, else `...` and its end: the end of a path is the part
 /// that tells folders apart.
 fn tail(s: &str, max: usize) -> String {
@@ -878,17 +901,20 @@ mod tests {
                 .collect()
         };
         let line = |packet: usize| -> String {
-            (0..20)
+            (0..BAR_WIDTH)
                 .map(|i| if i == packet { '^' } else { '~' })
                 .collect()
         };
         for link in [Link::Connecting, Link::Waiting, Link::Sending] {
             assert_eq!(frame(link, None, 0), format!(">{}<", line(0)));
-            assert_eq!(frame(link, None, 3).len(), 22);
+            assert_eq!(frame(link, None, 3).len(), BAR_WIDTH + 2);
         }
         // It travels one cell per tick and starts over at our end.
         assert_eq!(frame(Link::Sending, None, 7), format!(">{}<", line(7)));
-        assert_eq!(frame(Link::Sending, None, 21), format!(">{}<", line(1)));
+        assert_eq!(
+            frame(Link::Sending, None, BAR_WIDTH as u64 + 1),
+            format!(">{}<", line(1))
+        );
         assert!(frame(Link::Waiting, None, 5).ends_with("~?"));
         // Ended: fully connected, no packet, the whole line in the outcome's color.
         for (o, color) in [
@@ -899,7 +925,7 @@ mod tests {
             let spans = channel(Link::Sending, Some(o), 4);
             assert_eq!(
                 frame(Link::Sending, Some(o), 4),
-                format!(">{}<", "~".repeat(20))
+                format!(">{}<", "~".repeat(BAR_WIDTH))
             );
             assert!(spans.iter().all(|s| s.style.fg == Some(color)), "{o:?}");
         }
@@ -977,9 +1003,8 @@ mod tests {
         fs::write(deep.join("cat.heic"), vec![0; 2_500]).unwrap();
         let (tx, _rx) = mpsc::channel();
         let mut a = App::new(Backend::new("/x"), tx, fs::canonicalize(&deep).unwrap());
+        // Newest first, the cursor starts on cat.heic, written after raw/.
         press(&mut a, KeyCode::Char('f'));
-        press(&mut a, KeyCode::Char('j'));
-        press(&mut a, KeyCode::Char('j'));
         press(&mut a, KeyCode::Char(' '));
         a.add_items(["https://example.com".to_owned()]);
         let buf = render_buffer(&mut a, 80, 16);
@@ -1320,7 +1345,10 @@ esac"#,
         assert!(italic(&buf, "no Apple device heard yet"));
         assert!(italic(&buf, "no device selected"));
         fs::create_dir(tmp.path().join("void")).unwrap();
-        a.browser = Some(crate::browser::Browser::open(tmp.path().join("void")));
+        a.browser = Some(crate::browser::Browser::open(
+            tmp.path().join("void"),
+            false,
+        ));
         let buf = render_buffer(&mut a, 120, 20);
         assert!(italic(
             &buf,
