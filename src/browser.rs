@@ -1,9 +1,10 @@
 //! The file picker: one folder at a time, `..` first, then folders, then files; or, newest
-//! first, everything by its latest activity: what AirDrop sends is usually what just landed.
+//! first, everything by its last change: what AirDrop sends is usually what just landed.
 
 use std::cmp::Reverse;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use ratatui::widgets::ListState;
@@ -15,8 +16,9 @@ pub struct Entry {
     pub canon: String,
     pub is_dir: bool,
     pub size: u64,
-    /// Created here or modified, whichever is later: a download or an unzip keeps the
-    /// file's old modification time, but is born now.
+    /// Last change of any kind (ctime): written, moved, copied or unzipped here, but also a
+    /// permission change or a Finder tag. Only the kernel sets it, to now; unzip, `cp -p`
+    /// and `mv` keep the old modification date, and drag the creation date back with it.
     pub time: SystemTime,
 }
 
@@ -45,11 +47,7 @@ pub fn read_entries(dir: &Path, hidden: bool, newest: bool) -> io::Result<Vec<En
                 canon,
                 is_dir: meta.is_dir(),
                 size: meta.len(),
-                time: meta
-                    .created()
-                    .ok()
-                    .max(meta.modified().ok())
-                    .unwrap_or(UNIX_EPOCH),
+                time: UNIX_EPOCH + Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32),
             })
         })
         .collect();
@@ -209,27 +207,34 @@ mod tests {
     }
 
     #[test]
-    fn newest_first_puts_the_latest_entry_one_space_from_picked() {
+    fn newest_first_puts_what_just_landed_one_space_from_picked() {
         let (_tmp, root) = tree();
-        // Every entry is born now: modification times set ahead decide the order.
-        let soon = |s| SystemTime::now() + std::time::Duration::from_secs(s);
-        let touch = |name: &str, s| {
-            let f = fs::File::open(root.join(name)).unwrap();
-            f.set_modified(soon(s)).unwrap();
-        };
-        touch("beta.txt", 30);
-        touch("Zeta", 20);
-        touch("Alpha.md", 10);
+        // Moved in last, keeping a modification date from 2001, like an unzipped file.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let old = elsewhere.path().join("old.pdf");
+        fs::write(&old, "").unwrap();
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        fs::rename(&old, root.join("old.pdf")).unwrap();
         let mut b = Browser::open(root.clone(), false);
         b.state.select(Some(3));
         b.toggle_newest();
-        assert_eq!(&names(&b)[..4], ["..", "beta.txt", "Zeta", "Alpha.md"]);
-        assert_eq!(b.selected().unwrap().name, "beta.txt");
+        // Then the others, the last made first.
+        assert_eq!(
+            names(&b),
+            ["..", "old.pdf", "beta.txt", "Alpha.md", "Zeta", "alpha"]
+        );
+        assert_eq!(b.selected().unwrap().name, "old.pdf");
         b.cd(root.join("Zeta"));
         b.up();
         assert_eq!(b.selected().unwrap().name, "Zeta");
         b.toggle_newest();
-        assert_eq!(names(&b), ["..", "alpha", "Zeta", "Alpha.md", "beta.txt"]);
+        assert_eq!(
+            names(&b),
+            ["..", "alpha", "Zeta", "Alpha.md", "beta.txt", "old.pdf"]
+        );
         assert_eq!(b.selected().unwrap().name, "Zeta");
     }
 

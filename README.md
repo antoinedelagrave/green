@@ -28,7 +28,7 @@ green
 
 - See who is around, live, with their model and AirDrop mode.
 - Queue files, folders and URLs: drop them on the window, pick them in the file browser or type a URL.
-- Sort the file browser by *newest* elements to make your selection more efficient.
+- Pick what just landed: the file browser lists the newest elements first, or sorts them by name.
 - Send them to several receivers at once, zipped into one named file if you like.
 - Follow each transfer, and cancel it.
 - See the Apple devices heard nearby over Bluetooth.
