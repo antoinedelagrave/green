@@ -47,7 +47,14 @@ pub fn read_entries(dir: &Path, hidden: bool, newest: bool) -> io::Result<Vec<En
                 canon,
                 is_dir: meta.is_dir(),
                 size: meta.len(),
-                time: UNIX_EPOCH + Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32),
+                // A ctime before 1970 (foreign volumes) would overflow: the modification time.
+                time: u64::try_from(meta.ctime())
+                    .ok()
+                    .and_then(|s| {
+                        UNIX_EPOCH.checked_add(Duration::new(s, meta.ctime_nsec() as u32))
+                    })
+                    .or(meta.modified().ok())
+                    .unwrap_or(UNIX_EPOCH),
             })
         })
         .collect();
