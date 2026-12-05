@@ -235,8 +235,8 @@ fn file_browser_picks_a_file() {
     tui.wait_for("Fake iPhone");
     tui.send("f");
     tui.wait_for("docs/");
-    // .., docs/, fake-backend: down to docs, open it, down to the file, pick it.
-    tui.send("j\rj ");
+    // Newest first, .., fake-backend, docs/: down to docs, open it, pick the newest file.
+    tui.send("j\r ");
     tui.wait_for("[x] report.pdf");
     tui.send("\x1b");
     tui.wait_for("Items to send (1)");

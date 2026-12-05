@@ -131,6 +131,9 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub browser: Option<Browser>,
     browse_dir: PathBuf,
+    /// The browser lists newest first, else by name (`t`); kept until green quits like its
+    /// folder.
+    browse_newest: bool,
     /// Absolute paths or URLs, in the order added.
     pub items: Vec<String>,
     pub status: String,
@@ -182,6 +185,7 @@ impl App {
             prompt: None,
             browser: None,
             browse_dir,
+            browse_newest: true,
             items: Vec::new(),
             status: String::new(),
             status_warn: false,
@@ -725,7 +729,9 @@ impl App {
                 }
             }
             KeyCode::Char('/') => self.prompt = Some(Prompt::Filter),
-            KeyCode::Char('f') => self.browser = Some(Browser::open(self.browse_dir.clone())),
+            KeyCode::Char('f') => {
+                self.browser = Some(Browser::open(self.browse_dir.clone(), self.browse_newest))
+            }
             KeyCode::Char('u') => self.prompt = Some(Prompt::Url),
             KeyCode::Char('x') => {
                 self.items.pop();
@@ -804,11 +810,12 @@ impl App {
                 }
             }
             KeyCode::Char('.') => b.toggle_hidden(),
+            KeyCode::Char('t') => b.toggle_newest(),
             KeyCode::Char('~') => {
                 b.cd(env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from))
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('f') => {
-                self.browse_dir = b.dir.clone();
+                (self.browse_dir, self.browse_newest) = (b.dir.clone(), b.newest);
                 self.browser = None;
             }
             _ => {}
@@ -1027,10 +1034,10 @@ echo '{"outcome":"finished","items":["a"]}'"#;
         let (mut app, _rx) = app(tmp.path(), "");
 
         press(&mut app, KeyCode::Char('f'));
-        // .., docs/, fake-backend
+        // Newest first: .., fake-backend (written last), docs/.
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('j'));
+        // On report.pdf, the newest.
         press(&mut app, KeyCode::Char(' '));
         let report = root.join("docs/report.pdf").display().to_string();
         assert_eq!(app.items, std::slice::from_ref(&report));
