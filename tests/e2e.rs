@@ -80,6 +80,8 @@ impl Tui {
         cmd.env("GREEN_AGENT", &backend);
         // Zips go here, where a test can see what is left.
         cmd.env("TMPDIR", dir);
+        // vt100 answers no query: every start takes palette's no-answer path, wherever run.
+        cmd.env("COLORTERM", "truecolor");
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 

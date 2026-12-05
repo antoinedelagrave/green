@@ -1,10 +1,12 @@
 //! Drawing. Reads the App; the only state it touches is the lists' scroll positions.
 //!
 //! Colors are the terminal's 16 ANSI colors, so they follow its theme, and each one means
-//! one thing (see the palette below). crossterm drops them when `NO_COLOR` is set; bold, dim
-//! and reverse video still carry the structure then.
+//! one thing (see the palette below); the cursor row's background is computed from the
+//! theme's (`palette`). crossterm drops them when `NO_COLOR` is set; bold, dim and reverse
+//! video still carry the structure then.
 
 use std::env;
+use std::sync::OnceLock;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
@@ -182,13 +184,24 @@ fn border_line(f: &mut Frame, area: Rect, line: Line<'static>) {
     f.render_widget(Paragraph::new(line), row);
 }
 
-/// The cursor row. Reverse video would turn every colored span into a block of its color,
-/// so it gets a neutral background instead; without colors (`NO_COLOR`), reverse video.
+/// The cursor row, as lazygit draws it on light themes: bold, on the background tinted blue
+/// (`palette`), or on index 8 where the terminal did not tell its background. Reverse video
+/// would turn every colored span into a block of its color; without colors (`NO_COLOR`),
+/// reverse video.
 fn highlight_style() -> Style {
     match env::var_os("NO_COLOR") {
         Some(v) if !v.is_empty() => Style::new().add_modifier(Modifier::REVERSED),
-        _ => Style::new().bg(Color::DarkGray),
+        _ => Style::new()
+            .bg(SELECTION.get().copied().unwrap_or(Color::DarkGray))
+            .add_modifier(Modifier::BOLD),
     }
+}
+
+static SELECTION: OnceLock<Color> = OnceLock::new();
+
+/// Sets the cursor row's background for the run (`palette::selection`).
+pub fn set_selection((r, g, b): (u8, u8, u8)) {
+    let _ = SELECTION.set(Color::Rgb(r, g, b));
 }
 
 fn highlighted(list: List<'_>) -> List<'_> {

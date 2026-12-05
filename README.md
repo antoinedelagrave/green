@@ -1,10 +1,8 @@
 # green
 
-Propagate data efficiently with a Terminal User Interface (TUI) for AirDrop. See who is around, send
-files, folders and URLs to several receivers at once.
+Propagate data efficiently with a Terminal User Interface (TUI) for AirDrop. See who is around, send files, folders and URLs to several receivers at once.
 
-Selected elements can be compressed automatically into one instance and sent
-with a custom name.
+Selected elements can be compressed automatically into one instance and sent with a custom name.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif">
@@ -23,39 +21,34 @@ cargo install --locked --path .
 ```
 
 ## Usage
-One binary, nothing else. The first start asks Bluetooth access for your terminal app. Open the terminal user interface using the CLI command:
+One binary, nothing else. The first start asks Bluetooth access for your terminal app.
+
+### Terminal user interface (TUI)
 ```bash
 green
 ```
 
-Here are listed available actions and commands within the TUI. For instance, drop files on the terminal window, pick them with `f`, or type a URL with `u`. Mark receivers with `space` and
-press `enter` to send files and folders.
+- See who is around, live, with their model and AirDrop mode.
+- Queue files, folders and URLs: drop them on the window, pick them in the file browser or type a URL.
+- Send them to several receivers at once, zipped into one named file if you like.
+- Follow each transfer, and cancel it.
+- See the Apple devices heard nearby over Bluetooth.
 
-| Key | Receivers | File browser (`f`) |
-| --- | --- | --- |
-| j / k | move between receivers | move |
-| J / K | scroll the details | |
-| <- / -> | | parent / open folder |
-| space | mark a receiver | pick a file or folder |
-| enter | send | open or pick |
-| / | filter receivers | |
-| u | add a URL to send (typed or pasted) | |
-| tab | Nearby Apple devices heard over Bluetooth | |
-| n | label a receiver that hides its name | |
-| z | zip everything into one file for sending | |
-| x, X X | remove the last item, clear all | |
-| c | cancel transfers | |
-| . / ~ | | dotfiles / home |
-| q | quit | close |
+Each box lists its keys in its bottom border.
 
-**Contacts Only** receivers answer without their name. A label you give one with `n` is
-remembered in `~/.airdrop/known.json` and shown as "remembered, unverified": it is matched
-by identifiers any nearby device can copy, so it is a hint, not an identity.
+### Command line interface (CLI)
+The same, without a screen, for scripts and agents:
+```bash
+green list  # receivers around, with their ID
+green send --to 8f3c21a9d0e4 photo.jpg https://example.com
+```
+`send` exits 0 only when every receiver got everything. Both take `--json` to pipe the command's output in a JSON file.
+
+**Contacts Only** receivers answer without their name. A label you give one with `n` is remembered in `~/.airdrop/known.json` and shown as "remembered, unverified": it is matched by identifiers any nearby device can copy, so it is a hint, not an identity.
 
 ## How it works
 
-The same binary runs in three roles. `green --agent` watches the room continuously
-(Bonjour, the AirDrop `/Discover` request, Bluetooth) and streams JSON snapshots to the TUI. `green --send ID ITEM...` sends to one receiver through the private Sharing.framework, one process per receiver. Separate processes keep the private API's callbacks off the TUI's event loop and its crashes out of your terminal. Anything a nearby device sends is treated as hostile input: bounded in size, depth and time.
+The same binary runs in three roles. `green --agent` watches the room continuously (Bonjour, the AirDrop `/Discover` request, Bluetooth) and streams JSON snapshots to the TUI. `green --send ID ITEM...` sends to one receiver through the private Sharing.framework, one process per receiver. Separate processes keep the private API's callbacks off the TUI's event loop and its crashes out of your terminal. Anything a nearby device sends is treated as hostile input: bounded in size, depth and time.
 
 ## Development
 ```bash
@@ -67,5 +60,4 @@ devices are checked by hand.
 
 ## Acknowledgements
 
-green stands on [macos-airdrop](https://github.com/zemse/macos-airdrop) by Soham Zemse
-(MIT, `LICENSES/macos-airdrop-MIT.txt`): the reverse engineering of the private AirDrop API, the `/Discover` probe, the Bluetooth decoding and the store of known names. `src/agent/` and `src/peer.rs` are derived from its code.
+green stands on [macos-airdrop](https://github.com/zemse/macos-airdrop) by Soham Zemse (MIT, `LICENSES/macos-airdrop-MIT.txt`): the reverse engineering of the private AirDrop API, the `/Discover` probe, the Bluetooth decoding and the store of known names. `src/agent/` and `src/peer.rs` are derived from its code.
