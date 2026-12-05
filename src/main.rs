@@ -9,6 +9,7 @@
 //! - `agent`: discovery (Bonjour, `/Discover`, Bluetooth) behind `--agent`, sending behind
 //!   `--send`
 //! - `backend`: the process contracts with them
+//! - `cli`: `green list` and `green send`, the same work without a screen, for scripts
 //! - `archive`: zipping the payload (`z`) before it is sent
 //! - `peer`: receivers from a scan, their details and the filter match
 //! - `nearby`: Apple devices heard over Bluetooth, and what they broadcast
@@ -16,19 +17,23 @@
 //! - `input`: paths, URLs and dropped files into items
 //! - `app`: state and key handling
 //! - `ui`: drawing
+//! - `palette`: the cursor row's color, from the terminal's background
 
 mod agent;
 mod app;
 mod archive;
 mod backend;
 mod browser;
+mod cli;
 mod input;
 mod nearby;
+mod palette;
 mod peer;
 #[cfg(test)]
 mod testutil;
 mod ui;
 
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -49,35 +54,50 @@ use backend::{Backend, Msg};
 /// Input wait per frame: bounds key latency and how often transfer timers redraw.
 const FRAME: Duration = Duration::from_millis(100);
 
+/// Style marks: see `cli::render`.
 const HELP: &str = "\
 A propagator for files. Terminal UI for AirDrop on macOS to see who is around, send
 files, folders and URLs to one or several receivers, without the AirDrop sheet.
 
-Usage: green [FILE|URL]...
+{h}Usage:{/} {l}green{/} {p}[FILE|URL]...{/}
+       {l}green{/} {p}<COMMAND> [OPTIONS]{/}
 
 Opens the interface, with the given files, folders and URLs queued to send.
 Each box lists its keys in its bottom border.
 
-Options:
-  -h, --help     Print this help
-  -V, --version  Print the version
+{h}Commands:{/}
+  {l}list{/}     {i}Print the receivers around, with the ID send takes{/}
+  {l}send{/}     {i}Send to receivers by ID, and exit with how it went{/}
+  {l}version{/}  {i}Print the version{/}
 
-Files:
-  ~/.airdrop/known.json  Names remembered for receivers; delete it, with green
-                         closed, to forget them
+{h}Options:{/}
+  {l}-h{/}, {l}--help{/}     {i}Print this help{/}
+  {l}-V{/}, {l}--version{/}  {i}Print the version{/}
+
+{h}Files:{/}
+  {l}~/.airdrop/known.json{/}  {i}Names remembered for receivers; delete it, with green{/}
+                         {i}closed, to forget them{/}
 ";
 
 fn main() -> io::Result<()> {
     // Only the first argument is checked: a file named `--agent` is not worth supporting.
-    let args: Vec<String> = env::args().collect();
+    let Ok(args) = env::args_os()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<String>, _>>()
+    else {
+        eprintln!("green: arguments must be UTF-8 text\nTry green --help");
+        std::process::exit(2);
+    };
     match args.get(1).map(String::as_str) {
         Some("--agent") => agent::run(),
         Some("--send") => agent::send::run(&args[2..]),
+        Some("list") => std::process::exit(cli::list(&args[2..])),
+        Some("send") => std::process::exit(cli::send(&args[2..])),
         Some("-h" | "--help") => {
-            print!("green {}\n{HELP}", env!("CARGO_PKG_VERSION"));
+            print!("{}", cli::render(HELP));
             return Ok(());
         }
-        Some("-V" | "--version") => {
+        Some("version" | "-V" | "--version") => {
             println!("green {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
@@ -107,6 +127,10 @@ fn main() -> io::Result<()> {
     backend.spawn_agent(tx);
 
     let mut terminal = ratatui::init();
+    // In raw mode, before the event loop reads input: the terminal's answer must not reach it.
+    if let Some(rgb) = palette::selection() {
+        ui::set_selection(rgb);
+    }
     // ratatui's hook restores the screen on panic; also stop bracketed paste, or the shell
     // is left receiving wrapped pastes.
     let ratatui_hook = panic::take_hook();

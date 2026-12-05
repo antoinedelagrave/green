@@ -511,6 +511,7 @@ version = "0.3.0"
 dependencies = [
  "core-foundation",
  "crossterm",
+ "filedescriptor",
  "libc",
  "native-tls",
  "objc2",
