@@ -98,7 +98,8 @@ fn paint(text: &str, on: bool) -> String {
 }
 
 fn color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    // Empty counts as unset (no-color.org), as in `palette`.
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
 #[derive(Debug, PartialEq)]
@@ -274,6 +275,12 @@ pub fn send(args: &[String]) -> i32 {
     if !bad.is_empty() {
         return usage("send", &bad.join("; "));
     }
+    if let Some(bad) = o.to.iter().find(|id| !crate::agent::send::is_id(id)) {
+        return usage(
+            "send",
+            &format!("{:?} is not a receiver ID, from green list", clean(bad)),
+        );
+    }
     let mut ids: Vec<String> = Vec::new();
     for id in o.to {
         if !ids.contains(&id) {
@@ -411,7 +418,8 @@ fn watch(
                 }
                 last = Some(scan);
             }
-            Ok(Msg::Scan(Err(e))) => error = Some(e),
+            // Printed as is: the agent's last words may quote what a nearby device sent.
+            Ok(Msg::Scan(Err(e))) => error = Some(clean(&e)),
             Ok(_) => {}
             Err(_) => {
                 return last.ok_or_else(|| {
@@ -544,10 +552,21 @@ mod tests {
     }
 
     #[test]
-    fn an_id_named_like_help_is_sent_to_not_answered_with_help() {
+    fn an_id_named_like_help_is_not_answered_with_help() {
         let o = parse(&args(&["--to", "--help", "x"]), true, SEND_WAIT).unwrap();
         assert!(!o.help);
         assert_eq!(o.to, ["--help"]);
+    }
+
+    #[test]
+    fn a_discovery_error_cannot_drive_the_terminal() {
+        // Printed as is on stderr: the agent's last words may quote what a device sent.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Scan(Err("name \x1b]0;pwned\x07 here".into())))
+            .unwrap();
+        drop(tx);
+        let e = watch(&rx, Duration::from_secs(1), |_| false).unwrap_err();
+        assert!(!e.contains(char::is_control), "{e:?}");
     }
 
     #[test]

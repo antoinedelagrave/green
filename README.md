@@ -19,7 +19,7 @@ cargo install --locked --path .
 ```
 
 ## Usage
-One binary, nothing else. The first start asks Bluetooth access for your terminal app.
+One binary, nothing else; Homebrew also links it as `grn`. The first start asks Bluetooth access for your terminal app.
 
 ### Terminal user interface (TUI)
 ```bash

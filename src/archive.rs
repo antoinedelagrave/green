@@ -7,7 +7,9 @@
 //! folder `Name/` holding the items. `--sequesterRsrc` puts resource forks and extended
 //! attributes in `__MACOSX`, as Finder does.
 
+use std::fs::DirBuilder;
 use std::io::Read;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,16 +37,19 @@ impl Default for Tools {
     }
 }
 
-/// A fresh, empty scratch folder for one batch.
+/// A fresh, empty scratch folder for one batch, only ours to read. Never one that exists: a
+/// name taken (an old run's leftover, or planted, even as a symlink) moves on to the next.
 pub fn scratch_dir() -> io::Result<PathBuf> {
     static BATCH: AtomicUsize = AtomicUsize::new(0);
-    let n = BATCH.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!("green-{}-{n}", process::id()));
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
+    loop {
+        let n = BATCH.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("green-{}-{n}", process::id()));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return fs::canonicalize(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 1000 => {}
+            Err(e) => return Err(e),
+        }
     }
-    fs::create_dir_all(&dir)?;
-    fs::canonicalize(dir)
 }
 
 /// Deletes `dir` without waiting for the disk, which takes seconds for a staged copy of a big
@@ -110,13 +115,15 @@ pub fn default_name(paths: &[&Path]) -> String {
     }
 }
 
-/// A file name two items share; they would overwrite each other in the zip.
+/// A file name two items share, ignoring case as Macs do; they would overwrite each other in
+/// the zip, or on the receiver's disk. Names that differ only in their accents' encoding are
+/// caught by `zip`, on the disk.
 pub fn clash(paths: &[&Path]) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
     paths
         .iter()
         .filter_map(|p| p.file_name())
-        .find(|n| !seen.insert(*n))
+        .find(|n| !seen.insert(n.to_string_lossy().to_lowercase()))
         .map(|n| n.to_string_lossy().into_owned())
 }
 
@@ -159,12 +166,13 @@ pub fn zip(
     let stage_root = scratch.join("stage");
     let stage = stage_root.join(name);
     let dest = scratch.join(format!("{name}.zip"));
-    let mut steps: Vec<Command> = items
+    // Each copy with the name it takes in the stage, which must still be free.
+    let mut steps: Vec<(Option<PathBuf>, Command)> = items
         .iter()
         .map(|item| {
             let mut cp = Command::new(&tools.cp);
             cp.args(["-c", "-R", "-p"]).arg(item).arg(&stage);
-            cp
+            (item.file_name().map(|n| stage.join(n)), cp)
         })
         .collect();
     let mut ditto = Command::new(&tools.ditto);
@@ -172,7 +180,7 @@ pub fn zip(
         .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
         .arg(&stage)
         .arg(&dest);
-    steps.push(ditto);
+    steps.push((None, ditto));
 
     let current = Arc::new(Mutex::new(None));
     let canceled = Arc::new(AtomicBool::new(false));
@@ -201,14 +209,24 @@ pub fn zip(
     (job, dest)
 }
 
-/// Runs the steps in order; the first failure, or a cancel, skips the rest.
+/// Runs the steps in order; the first failure, or a cancel, skips the rest. A step whose
+/// name is already taken fails: the disk, not `clash`, knows which names it takes for one
+/// (case, and accents encoded two ways: `é` or `e` + `´`), and a copy there would replace
+/// a file or merge into a folder.
 fn run(
-    steps: Vec<Command>,
+    steps: Vec<(Option<PathBuf>, Command)>,
     current: &Mutex<Option<Child>>,
     canceled: &AtomicBool,
 ) -> Result<(), String> {
-    for mut cmd in steps {
+    for (into, mut cmd) in steps {
         let program = cmd.get_program().to_string_lossy().into_owned();
+        if let Some(into) = into.filter(|p| p.symlink_metadata().is_ok()) {
+            let name = into.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!(
+                "two items would be named {name} in the zip (this Mac reads names that differ \
+                 only in case or accents as one)"
+            ));
+        }
         let err = {
             let mut slot = current.lock().unwrap_or_else(PoisonError::into_inner);
             if canceled.load(Ordering::Relaxed) {
@@ -287,14 +305,43 @@ mod tests {
         ];
         assert_eq!(clash(&same), Some("notes.txt".into()));
         assert_eq!(clash(&[Path::new("/a/x"), Path::new("/a/y")]), None);
+        // The receiver's Mac, like this one, ignores case: one would replace the other.
+        let case = [Path::new("/x/Notes.txt"), Path::new("/y/notes.txt")];
+        assert!(clash(&case).is_some());
     }
 
     #[test]
-    fn scratch_dirs_are_fresh_and_distinct() {
+    fn names_the_disk_takes_for_one_never_lose_a_file() {
+        // `café` typed two ways (NFC, NFD) and folders differing in case: APFS sees one
+        // name each, so a copy would replace or merge into the other. Refused, not zipped.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for (dir, name) in [("x", "caf\u{e9}.txt"), ("y", "cafe\u{301}.txt")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(name), dir).unwrap();
+        }
+        let (a, b) = (root.join("x/caf\u{e9}.txt"), root.join("y/cafe\u{301}.txt"));
+        let scratch = root.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let (tx, rx) = mpsc::channel();
+        zip(&Tools::default(), &[&a, &b], "Trip", &scratch, tx);
+        let msg = recv(&rx);
+        assert!(
+            matches!(&msg, Msg::Packed { result: Err(w) } if w.contains("would be named")),
+            "{msg:?}"
+        );
+        assert!(!scratch.join("stage").exists());
+    }
+
+    #[test]
+    fn scratch_dirs_are_fresh_private_and_distinct() {
+        use std::os::unix::fs::PermissionsExt;
         let a = scratch_dir().unwrap();
         let b = scratch_dir().unwrap();
         assert_ne!(a, b);
         assert!(a.is_dir() && fs::read_dir(&a).unwrap().next().is_none());
+        let mode = fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
         fs::remove_dir_all(a).unwrap();
         fs::remove_dir_all(b).unwrap();
     }

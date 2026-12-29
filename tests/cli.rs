@@ -152,6 +152,9 @@ fn misuse_is_a_usage_error_and_sends_nothing() {
         &["send", "https://example.com"][..],
         &["send", "--to", "aaaa00000001"],
         &["send", "--to", "aaaa00000001", "no-such-file"],
+        // IDs the sender would refuse: said now, not after the whole wait.
+        &["send", "--to", "", "https://example.com"],
+        &["send", "--to", "-x", "https://example.com"],
         &["list", "--to", "aaaa00000001"],
         &["list", "--wait", "soon"],
     ] {

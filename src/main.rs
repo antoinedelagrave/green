@@ -37,13 +37,14 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, io, mem, panic};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use ratatui::crossterm::execute;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
@@ -156,18 +157,51 @@ fn run(
     rx: &Receiver<Msg>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    let mut answer = None;
     while !app.quit && !stop.load(Ordering::Relaxed) {
         terminal.draw(|f| ui::draw(f, app))?;
         if event::poll(FRAME)? {
             match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    if !late_answer(&mut answer, &k) {
+                        app.key(k);
+                    }
+                }
                 Event::Paste(text) => app.paste(&text),
                 _ => {}
             }
+        }
+        // A signal during the wait above: no news may start anything (`App::on_msg`).
+        if stop.load(Ordering::Relaxed) {
+            app.quit = true;
         }
         for m in backend::latest_scans(rx.try_iter()) {
             app.on_msg(m);
         }
     }
     Ok(())
+}
+
+/// The terminal's answer to `palette`'s question, arriving after its wait (ssh, a loaded
+/// machine), comes in as keys: `ESC ] 11;rgb:RRRR/GGGG/BBBB ESC \` reads as Alt+], the text,
+/// then Alt+\ (Ctrl+G where a BEL ends it); `/` in it would open the filter. True for each of
+/// its keys, which are dropped. Bounded, so a stray Alt+] cannot eat what is typed next.
+fn late_answer(open: &mut Option<(Instant, usize)>, k: &KeyEvent) -> bool {
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    if let Some((since, n)) = open.as_mut() {
+        if since.elapsed() < Duration::from_secs(1) && *n < 64 {
+            *n += 1;
+            let bel = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('g');
+            if bel || (alt && k.code == KeyCode::Char('\\')) {
+                *open = None;
+            }
+            return true;
+        }
+        *open = None;
+    }
+    if alt && k.code == KeyCode::Char(']') {
+        *open = Some((Instant::now(), 0));
+        return true;
+    }
+    false
 }

@@ -16,9 +16,8 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-// ponytail: an answer later than this reaches the event loop as keys (crossterm reads
-// `ESC ]` as Alt+], then `/` opens the filter); read on past WAIT once `ESC ]` has
-// arrived, or drop Alt+] to Alt+\ in `run`, if it bites (ssh).
+// An answer later than this reaches the event loop as keys, which `run` drops
+// (`late_answer`).
 const WAIT: Duration = Duration::from_millis(200);
 /// lazygit's.
 const BLUE: (u8, u8, u8) = (0x00, 0x64, 0xff);

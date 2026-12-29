@@ -164,11 +164,16 @@ pub fn run(args: &[String]) -> ! {
     std::process::exit(code);
 }
 
+/// What a receiver ID can be; `green send` checks it before waiting for the room.
+pub fn is_id(id: &str) -> bool {
+    !(id.is_empty() || id.contains('.') || id.starts_with('-'))
+}
+
 fn send(args: &[String]) -> Result<Value, String> {
     let [id, items @ ..] = args else {
         return Err("usage: green --send ID ITEM...".into());
     };
-    if id.is_empty() || id.contains('.') || id.starts_with('-') {
+    if !is_id(id) {
         return Err(format!("{id:?} is not a receiver ID"));
     }
     if items.is_empty() {

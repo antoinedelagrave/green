@@ -361,3 +361,31 @@ fn help_version_and_unknown_options_answer_without_a_terminal() {
     assert_eq!(unknown.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option --nope"));
 }
+
+#[test]
+fn a_late_background_answer_is_not_typed_into_the_tui() {
+    // Over ssh, or on a loaded machine, the terminal answers palette's OSC 11 and DA1 after
+    // its wait: those bytes reach the event loop as keys (`/` opens the filter).
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let mut tui = Tui::start(&dir, &[]);
+    tui.wait_for("Fake iPhone");
+    // Ended by ST, as most terminals do, then by BEL, as some do.
+    tui.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c");
+    tui.send("\x1b]11;rgb:0000/0000/0000\x07");
+    thread::sleep(Duration::from_millis(1500));
+    let screen = tui.contents();
+    assert!(
+        !screen.contains("filter:"),
+        "late answer opened the filter:\n{screen}"
+    );
+    assert!(
+        screen.contains("Fake iPhone"),
+        "late answer hid the receivers:\n{screen}"
+    );
+    // Keys after it work again.
+    tui.send("/");
+    tui.wait_for("filter:");
+    tui.send("\x03");
+    assert!(tui.wait_exit());
+}

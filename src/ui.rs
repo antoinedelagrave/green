@@ -80,8 +80,15 @@ const BAR_WIDTH: usize = 10;
 const TICK_MS: u128 = 100;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    // No message, no row: the boxes reach the bottom of the terminal.
-    let status_rows = u16::from(!app.shown_status().is_empty());
+    // No message, no row: the boxes reach the bottom of the terminal. A long one wraps, up to
+    // three rows: a batch's verdict names every receiver.
+    // ponytail: rows counted with our word wrap; ratatui's may take one more and clip the end.
+    let width = usize::from(f.area().width).max(1);
+    let status_rows: usize = wrap_words(app.shown_status(), width)
+        .iter()
+        .map(|l| Span::from(l.as_str()).width().div_ceil(width).max(1))
+        .sum();
+    let status_rows = status_rows.min(3) as u16;
     let [top, status] =
         Layout::vertical([Constraint::Min(8), Constraint::Length(status_rows)]).areas(f.area());
     draw_receivers(f, app, top, items_list(app));
@@ -102,7 +109,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Style::new()
     };
     f.render_widget(
-        Paragraph::new(app.shown_status()).style(status_style),
+        Paragraph::new(app.shown_status())
+            .wrap(Wrap { trim: true })
+            .style(status_style),
         status,
     );
     draw_naming(f, app, top.union(status));
@@ -258,9 +267,9 @@ fn items_list(app: &App) -> List<'static> {
             }
         })
         .collect();
-    let title = match &app.zip_name {
-        Some(name) => format!(" Items to send ({}) → {name}.zip ", app.items.len()),
-        None => format!(" Items to send ({}) ", app.items.len()),
+    let title = match (&app.zip_name, zipping) {
+        (Some(name), true) => format!(" Items to send ({}) → {name}.zip ", app.items.len()),
+        _ => format!(" Items to send ({}) ", app.items.len()),
     };
     List::new(rows).block(pane(title))
 }
@@ -336,11 +345,7 @@ fn list_title(name: &str, app: &App, shown: usize, total: usize) -> String {
 fn receiver_list(f: &mut Frame, app: &mut App, area: Rect) {
     let visible = app.visible();
     let mut title = list_title("Receivers", app, visible.len(), app.peers.len());
-    let marked = app
-        .peers
-        .iter()
-        .filter(|p| app.marked.contains(&p.id))
-        .count();
+    let marked = app.peers.iter().filter(|p| app.is_marked(p)).count();
     if marked > 0 {
         title += &format!(", {marked} marked");
     }
@@ -348,7 +353,7 @@ fn receiver_list(f: &mut Frame, app: &mut App, area: Rect) {
     let rows: Vec<ListItem> = visible
         .iter()
         .map(|p| {
-            let mut spans = vec![check(app.marked.contains(&p.id)), p.label.clone().bold()];
+            let mut spans = vec![check(app.is_marked(p)), p.label.clone().bold()];
             if p.remembered {
                 // Its own color, so a broadcast name cannot pass for a remembered one.
                 spans.push("  remembered, unverified".fg(WARN));
@@ -437,14 +442,19 @@ fn list_keys(
     match app.prompt == Some(Prompt::Filter) {
         true => {
             border_line(f, area, filter_line(app));
+            // A pasted filter can be any length: the cursor stops at the border.
             let typed = FILTER_FIELD.len() + Span::from(app.filter.as_str()).width();
-            f.set_cursor_position((area.x + 1 + typed as u16, area.bottom().saturating_sub(1)));
+            let x = area
+                .x
+                .saturating_add(u16::try_from(1 + typed).unwrap_or(u16::MAX))
+                .min(area.right().saturating_sub(1));
+            f.set_cursor_position((x, area.bottom().saturating_sub(1)));
         }
         false => border_keys(f, area, keys, reserve),
     }
 }
 
-fn receiver_details(f: &mut Frame, app: &App, area: Rect) {
+fn receiver_details(f: &mut Frame, app: &mut App, area: Rect) {
     let (head, lines): (String, Vec<Line>) = match app.selected() {
         Some(p) => (
             format!(" {} ", p.label),
@@ -472,6 +482,9 @@ fn receiver_details(f: &mut Frame, app: &App, area: Rect) {
     // behind ratatui's unstable-rendered-line-info feature.
     let width = usize::from(area.width.saturating_sub(2)).max(1);
     let rows: usize = lines.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+    // `J` stops at the last row: a long field from a nearby device wraps over many.
+    let last = u16::try_from(rows.saturating_sub(1)).unwrap_or(u16::MAX);
+    app.details_scroll = app.details_scroll.min(last);
     let more = rows > usize::from(area.height.saturating_sub(2)) || app.details_scroll > 0;
     let text = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
@@ -529,9 +542,11 @@ fn nearby_list(f: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
+    // A dead discovery first: the list above is then only its last word.
     let note = Span::from(
-        app.ble_error
+        app.scan_error
             .as_ref()
+            .or(app.ble_error.as_ref())
             .map(|e| format!(" {e} "))
             .unwrap_or_default(),
     )
@@ -703,7 +718,8 @@ fn channel(link: Link, outcome: Option<Outcome>, tick: u64) -> Vec<Span<'static>
 ///
 /// Sized once per batch, from what does not change while it runs (title, receivers, zip
 /// name) and room for the widest running text: stages and timers come and go without the
-/// window moving. An end summary longer than that is clipped; the status line has it whole.
+/// window moving. An end summary longer than that is clipped; the status line has them all,
+/// failures first, on up to three rows.
 fn draw_sending(f: &mut Frame, app: &App, area: Rect) {
     let width = |s: &str| Span::from(s).width();
     // Names padded to one width, so the antennas line up.
@@ -743,9 +759,10 @@ fn draw_sending(f: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(0);
     let lines = usize::from(app.pack.is_some()) + app.receivers.len();
     // Borders, two columns of padding each side, a blank row above and below.
+    // A pasted URL in the title can be any length.
     let float = area.centered(
-        Constraint::Length(inner as u16 + 6),
-        Constraint::Length(lines as u16 + 4),
+        Constraint::Length(u16::try_from(inner + 6).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(lines + 4).unwrap_or(u16::MAX)),
     );
     f.buffer_mut()
         .set_style(area, Style::new().add_modifier(Modifier::DIM));
@@ -1232,7 +1249,7 @@ esac"#,
         assert!(!screen.contains(">~"), "{screen}");
         assert!(
             screen.contains(
-                "Alice: sent 1 item(s); Bob: declined or canceled by them; Carol: failed at connecting: boom"
+                "1 of 3 sent: Bob: declined or canceled by them; Carol: failed at connecting: boom; Alice: sent 1 item(s)"
             ),
             "{screen}"
         );
@@ -1508,6 +1525,122 @@ esac"#,
         press(&mut a, KeyCode::Char('J'));
         press(&mut a, KeyCode::Char('k'));
         assert!(render(&mut a, 100, 24).contains("row00"));
+    }
+
+    #[test]
+    fn rows_after_a_long_field_can_be_scrolled_to() {
+        // A nearby device picks its model string: a long one wraps over many rows, and the
+        // rows under it must stay reachable.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        a.on_msg(Msg::Scan(Ok(json!({"peers": [{
+            "id": "a", "name": "A", "model": "M".repeat(5000), "mode": "everyone",
+            "replied": true, "network": {"interfaces": ["awdl0"]}
+        }]}))));
+        for _ in 0..200 {
+            press(&mut a, KeyCode::Char('J'));
+            render(&mut a, 120, 24);
+        }
+        // The details row, not the list's: its key is in front.
+        let screen = render(&mut a, 120, 24);
+        assert!(screen.contains("network  awdl0"), "{screen}");
+        press(&mut a, KeyCode::Char('K'));
+        assert!(
+            render(&mut a, 120, 24).contains("network  awdl0"),
+            "K right after the end scrolls back one row, not through invisible ones"
+        );
+    }
+
+    #[test]
+    fn the_nearby_view_says_when_discovery_died() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        a.on_msg(Msg::Scan(Ok(json!({"peers": [],
+            "ble": [{"id": "x", "kind": "iPhone", "rssi": -50}]}))));
+        press(&mut a, KeyCode::Tab);
+        a.on_msg(Msg::Scan(Err("discovery stopped: boom".into())));
+        let screen = render(&mut a, 120, 24);
+        assert!(screen.contains("discovery stopped: boom"), "{screen}");
+    }
+
+    #[test]
+    fn huge_pasted_text_draws_without_overflow() {
+        // Pasted, not typed: a filter or a URL can be any length.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        press(&mut a, KeyCode::Char('/'));
+        a.paste(&"a".repeat(65_526));
+        render(&mut a, 100, 24);
+
+        let bin = fake_backend(tmp.path(), "read _");
+        let (tx, rx) = mpsc::channel();
+        let mut a = App::new(Backend::new(bin), tx, fs::canonicalize(tmp.path()).unwrap());
+        a.on_msg(Msg::Scan(Ok(json!({"peers": [{"id": "a", "name": "A"}]}))));
+        press(&mut a, KeyCode::Char(' '));
+        // " Sending <url> to A " is the window's widest line: + 6 overflows a u16.
+        a.add_items([format!("https://{}", "a".repeat(65_509))]);
+        press(&mut a, KeyCode::Enter);
+        let drawn =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(&mut a, 100, 24)));
+        a.cancel();
+        while !matches!(recv(&rx), Msg::Done { .. }) {}
+        assert!(drawn.is_ok());
+    }
+
+    #[test]
+    fn a_long_verdict_keeps_every_receiver_on_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_backend(
+            tmp.path(),
+            r#"echo '{"outcome":"failed","stage":"waiting_for_answer","error":{"E":{"description":"The operation could not be completed. (SFOperationErrorDomain error -1, the receiver went away)"}}}'; exit 1"#,
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut a = App::new(Backend::new(bin), tx, fs::canonicalize(tmp.path()).unwrap());
+        a.on_msg(Msg::Scan(Ok(json!({"peers": [
+            {"id": "a", "name": "Alice's MacBook Pro"}, {"id": "b", "name": "Bob's iPhone"}
+        ]}))));
+        a.add_items(["https://example.com".to_owned()]);
+        press(&mut a, KeyCode::Char(' '));
+        press(&mut a, KeyCode::Char('j'));
+        press(&mut a, KeyCode::Char(' '));
+        press(&mut a, KeyCode::Enter);
+        let mut done = 0;
+        while done < 2 {
+            let m = recv(&rx);
+            done += matches!(m, Msg::Done { .. }) as usize;
+            a.on_msg(m);
+        }
+        a.ended = a.ended.map(|t| t - crate::app::HOLD);
+        let screen = render(&mut a, 100, 24);
+        // The wrapped rows under the boxes, read back as one line.
+        let status = screen
+            .lines()
+            .skip_while(|l| !l.starts_with('╰'))
+            .skip(1)
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for name in [
+            "0 of 2 sent",
+            "Alice's MacBook Pro: failed",
+            "Bob's iPhone: failed",
+        ] {
+            assert!(status.contains(name), "{name}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn a_zip_is_named_only_when_there_is_something_to_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(tmp.path());
+        a.add_items(["https://example.com".to_owned()]);
+        press(&mut a, KeyCode::Char('z'));
+        press(&mut a, KeyCode::Enter);
+        let screen = render(&mut a, 100, 20);
+        assert!(!screen.contains("→ Archive.zip"), "{screen}");
+        fs::write(tmp.path().join("note.txt"), "x").unwrap();
+        a.add_items([tmp.path().join("note.txt").display().to_string()]);
+        assert!(render(&mut a, 100, 20).contains("→ Archive.zip"));
     }
 
     #[test]
